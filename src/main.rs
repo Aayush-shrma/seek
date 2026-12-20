@@ -6,6 +6,7 @@ mod calc;
 mod content;
 mod files;
 mod icon;
+mod update;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -18,7 +19,7 @@ use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, State, W
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 struct Config {
     hotkey: String,
@@ -28,6 +29,53 @@ struct Config {
     index_pdfs: bool,
     web_search: String,
     max_results: usize,
+    look: Look,
+    auto_check_updates: bool,
+    auto_install_updates: bool,
+}
+
+/// How the bar looks; the palettes themselves live in ui/themes.js.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+struct Look {
+    theme: String,    // dark light system midnight graphite ocean forest rose sunset paper
+    accent: String,   // "" = the theme's own, or #rrggbb
+    shape: String,    // round small square
+    size: String,     // compact default large
+    position: String, // high upper center
+    animations: bool,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look { theme: "dark".into(), accent: String::new(), shape: "round".into(), size: "default".into(), position: "upper".into(), animations: true }
+    }
+}
+
+impl Look {
+    fn width(&self) -> f64 {
+        match self.size.as_str() {
+            "compact" => 600.0,
+            "large" => 780.0,
+            _ => 680.0,
+        }
+    }
+    /// Page zoom of the bar (= ZOOM in the settings page's preview).
+    fn zoom(&self) -> f64 {
+        match self.size.as_str() {
+            "compact" => 0.92,
+            "large" => 1.12,
+            _ => 1.0,
+        }
+    }
+    /// Top of the bar, as a share of the screen height.
+    fn top(&self) -> f64 {
+        match self.position.as_str() {
+            "high" => 0.18,
+            "center" => 0.36,
+            _ => 0.27,
+        }
+    }
 }
 
 impl Default for Config {
@@ -47,6 +95,9 @@ impl Default for Config {
             index_pdfs: true,
             web_search: "https://www.google.com/search?q=".into(),
             max_results: 40,
+            look: Look::default(),
+            auto_check_updates: true,
+            auto_install_updates: false,
         }
     }
 }
@@ -87,7 +138,7 @@ impl History {
 }
 
 struct Core {
-    cfg: Config,
+    cfg: RwLock<Config>,
     cfg_path: PathBuf,
     files: Arc<files::Files>,
     content: Arc<content::Content>,
@@ -95,6 +146,8 @@ struct Core {
     history: Mutex<History>,
     history_path: PathBuf,
     hotkey_error: Mutex<Option<String>>,
+    /// A newer release found by the background check.
+    update: Mutex<Option<update::Release>>,
 }
 
 fn item(kind: &str, title: impl Into<String>, sub: impl Into<String>, path: impl Into<String>, score: i32) -> Item {
@@ -112,7 +165,10 @@ impl Core {
     /// `with_files: false` answers instantly (apps, calc, commands); the UI then asks again with files.
     fn search(&self, raw: &str, with_files: bool) -> Vec<Item> {
         let q = raw.trim();
-        let max = self.cfg.max_results;
+        let (max, web_search) = {
+            let c = self.cfg.read().unwrap();
+            (c.max_results, c.web_search.clone())
+        };
         if q.is_empty() {
             return vec![];
         }
@@ -143,7 +199,7 @@ impl Core {
             return vec![item("shell", if cmd.is_empty() { "Type a command to run" } else { cmd }, if cfg!(windows) { "Run in PowerShell" } else { "Run in terminal" }, cmd, 0)];
         }
         if let Some(w) = raw.trim_start().strip_prefix("g ") {
-            return vec![item("web", format!("Search the web for \"{}\"", w.trim()), self.cfg.web_search.clone(), format!("{}{}", self.cfg.web_search, actions::url_encode(w.trim())), 0)];
+            return vec![item("web", format!("Search the web for \"{}\"", w.trim()), web_search.clone(), format!("{}{}", web_search, actions::url_encode(w.trim())), 0)];
         }
 
         let mut out = vec![];
@@ -171,8 +227,8 @@ impl Core {
         if "seek reindex".contains(&lq) && lq.len() >= 4 {
             out.push(item("sys", "Seek: rebuild file index", "Rescan all drives", "reindex", 200));
         }
-        if "seek settings config".contains(&lq) && lq.len() >= 4 {
-            out.push(item("sys", "Seek: open settings file", self.cfg_path.to_string_lossy(), "config", 200));
+        if "seek settings preferences options".split(' ').any(|w| w.starts_with(&lq) || lq.starts_with(w)) && lq.len() >= 3 {
+            out.push(item("sys", "Seek Settings", "Folders for /img and /pdf, hotkey, start at login…", "settings", 260));
         }
         for h in if with_files { self.files.search(q, max) } else { vec![] } {
             let p = h.path.to_string_lossy().to_string();
@@ -186,7 +242,7 @@ impl Core {
         if self.files.building.load(Relaxed) && self.files.ix.read().unwrap().len() == 0 {
             out.push(item("info", format!("Indexing files… {} so far", self.files.progress.load(Relaxed)), "First scan takes a minute; later starts are instant", "", 0));
         }
-        out.push(item("web", format!("Search the web for \"{q}\""), "Web search", format!("{}{}", self.cfg.web_search, actions::url_encode(q)), -100_000));
+        out.push(item("web", format!("Search the web for \"{q}\""), "Web search", format!("{}{}", web_search, actions::url_encode(q)), -100_000));
         out
     }
 
@@ -216,7 +272,7 @@ async fn act(app: AppHandle, core: State<'_, Arc<Core>>, item: Item, action: Str
         ("open", "calc") | ("copy", _) => actions::copy(p),
         ("open", "sys") => match p {
             "reindex" => Ok(core.files.rebuild()),
-            "config" => actions::open(&core.cfg_path.to_string_lossy()),
+            "settings" => Ok(open_settings(&app)),
             _ => actions::system(p),
         },
         ("open", "shell") => actions::terminal(&dirs::home_dir().unwrap_or_default(), Some(p)),
@@ -255,8 +311,12 @@ async fn act(app: AppHandle, core: State<'_, Arc<Core>>, item: Item, action: Str
 }
 
 #[tauri::command]
-fn resize(window: WebviewWindow, h: f64) {
-    let _ = window.set_size(LogicalSize::new(680.0, h.clamp(52.0, 600.0)));
+fn resize(window: WebviewWindow, core: State<'_, Arc<Core>>, h: f64) {
+    let (width, zoom) = {
+        let c = core.cfg.read().unwrap();
+        (c.look.width(), c.look.zoom())
+    };
+    let _ = window.set_size(LogicalSize::new(width, (h * zoom).clamp(40.0, 760.0)));
 }
 
 #[tauri::command]
@@ -272,7 +332,7 @@ fn info(core: State<'_, Arc<Core>>) -> serde_json::Value {
         "os": std::env::consts::OS,
         "files": files,
         "content": core.content.status.lock().unwrap().clone(),
-        "hotkey": core.cfg.hotkey,
+        "hotkey": core.cfg.read().unwrap().hotkey,
         "hotkeyError": core.hotkey_error.lock().unwrap().clone(),
     })
 }
@@ -292,6 +352,229 @@ fn dark_frame(w: &WebviewWindow) {
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND as *const _ as _, 4);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const _ as _, 4);
     }
+}
+
+fn hex_rgb(h: &str) -> Option<(u8, u8, u8)> {
+    let h = h.trim_start_matches('#');
+    let n = u32::from_str_radix(h.get(..6)?, 16).ok()?;
+    Some(((n >> 16) as u8, (n >> 8) as u8, n as u8))
+}
+
+/// The window around the page follows the theme: light/dark title & frame, background (no white flash), corners, border.
+#[tauri::command]
+fn frame_style(window: WebviewWindow, core: State<'_, Arc<Core>>, bg: String, border: String, light: bool, system: bool, shape: String) {
+    if window.label() == "main" {
+        let _ = window.set_zoom(core.cfg.read().unwrap().look.zoom());
+    }
+    let _ = window.set_theme(if system { None } else if light { Some(tauri::Theme::Light) } else { Some(tauri::Theme::Dark) });
+    if let Some((r, g, b)) = hex_rgb(&bg) {
+        let _ = window.set_background_color(Some(tauri::window::Color(r, g, b, 255)));
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::*;
+        let Ok(h) = window.hwnd() else { return };
+        let hwnd = HWND(h.0 as _);
+        let dark: u32 = (!light) as u32;
+        let corner = match shape.as_str() {
+            "square" => DWMWCP_DONOTROUND,
+            "small" => DWMWCP_ROUNDSMALL,
+            _ => DWMWCP_ROUND,
+        };
+        let border = hex_rgb(&border).map(|(r, g, b)| (b as u32) << 16 | (g as u32) << 8 | r as u32).unwrap_or(0x003a3a3a); // COLORREF is BGR
+        unsafe {
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
+            if window.label() == "main" {
+                let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as _, 4);
+                let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const _ as _, 4);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (border, shape);
+}
+
+#[tauri::command]
+fn look_get(core: State<'_, Arc<Core>>) -> Look {
+    core.cfg.read().unwrap().look.clone()
+}
+
+/// Check GitHub for a newer Seek. Remembers it for the tray and for auto-install.
+fn check_update(app: &AppHandle) -> Result<Option<update::Release>, String> {
+    let r = update::latest()?;
+    let newer = update::is_newer(&r.version, env!("CARGO_PKG_VERSION")).then_some(r);
+    *app.state::<Arc<Core>>().update.lock().unwrap() = newer.clone();
+    if let (Some(r), Some(item)) = (&newer, app.try_state::<UpdateItem>()) {
+        let _ = item.0.set_text(format!("Install update {}…", r.version));
+    }
+    Ok(newer)
+}
+
+/// The tray's update entry, renamed when an update is found.
+struct UpdateItem(MenuItem<tauri::Wry>);
+
+#[tauri::command]
+async fn update_check(app: AppHandle) -> serde_json::Value {
+    match check_update(&app) {
+        Ok(r) => serde_json::json!({ "current": env!("CARGO_PKG_VERSION"), "available": r }),
+        Err(e) => serde_json::json!({ "current": env!("CARGO_PKG_VERSION"), "error": e }),
+    }
+}
+
+#[tauri::command]
+async fn update_install(app: AppHandle) -> Result<(), String> {
+    let r = match app.state::<Arc<Core>>().update.lock().unwrap().clone() {
+        Some(r) => r,
+        None => return Err("No update to install; check first".into()),
+    };
+    update::install(&r)?;
+    app.exit(0);
+    Ok(())
+}
+
+/// Check at launch and every hour; install on its own only while the bar is closed, if allowed.
+fn update_loop(app: AppHandle) {
+    std::thread::sleep(std::time::Duration::from_secs(20));
+    loop {
+        let cfg = app.state::<Arc<Core>>().cfg.read().unwrap().clone();
+        if cfg.auto_check_updates {
+            if let Ok(Some(r)) = check_update(&app) {
+                let busy = app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false)) || app.get_webview_window("settings").is_some();
+                if cfg.auto_install_updates && !busy && update::install(&r).is_ok() {
+                    app.exit(0);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    }
+}
+
+const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-gpu"; // = tauri.conf.json
+
+fn open_settings(app: &AppHandle) {
+    open_settings_at(app, "");
+}
+
+/// Show the Settings window (at `section`, e.g. "about"), creating it the first time.
+fn open_settings_at(app: &AppHandle, section: &str) {
+    if let Some(w) = app.get_webview_window("main") {
+        hide_bar(&w);
+    }
+    if let Some(w) = app.get_webview_window("settings") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        if !section.is_empty() {
+            let _ = w.emit("goto", section);
+        }
+        return;
+    }
+    let url = format!("settings.html#{section}");
+    // built off the main thread: building a window from an event handler can deadlock on Windows
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let w = tauri::WebviewWindowBuilder::new(&app, "settings", tauri::WebviewUrl::App(url.into()))
+            .title("Seek Settings")
+            .inner_size(940.0, 700.0)
+            .min_inner_size(640.0, 480.0)
+            .center()
+            .theme(Some(tauri::Theme::Dark))
+            .background_color(tauri::window::Color(32, 32, 32, 255))
+            .additional_browser_args(BROWSER_ARGS) // must match the bar's, they share one WebView2 profile
+            .build();
+        if let Err(e) = w {
+            eprintln!("settings window: {e}");
+        }
+    });
+}
+
+/// Make `hotkey` the global shortcut, replacing the current one.
+fn set_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
+    let s: Shortcut = hotkey.parse().map_err(|e| format!("\"{hotkey}\" isn't a valid shortcut: {e}"))?;
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+    gs.register(s).map_err(|e| format!("{hotkey} is taken by another app (Flow Launcher, PowerToys…?): {e}"))
+}
+
+#[tauri::command]
+fn settings_get(app: AppHandle, core: State<'_, Arc<Core>>) -> serde_json::Value {
+    let (img, pdf) = core.content.counts();
+    serde_json::json!({
+        "cfg": *core.cfg.read().unwrap(),
+        "autostart": app.autolaunch().is_enabled().unwrap_or(false),
+        "files": core.files.ix.read().unwrap().len(),
+        "indexingFiles": core.files.building.load(Relaxed),
+        "images": img,
+        "pdfs": pdf,
+        "content": core.content.status.lock().unwrap().clone(),
+        "hotkeyError": core.hotkey_error.lock().unwrap().clone(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "learned": core.history.lock().unwrap().picks.len(),
+        "update": core.update.lock().unwrap().clone(),
+    })
+}
+
+/// Apply and save settings. A hotkey that can't be registered is refused and the old one kept.
+#[tauri::command]
+fn settings_save(app: AppHandle, core: State<'_, Arc<Core>>, cfg: Config) -> Result<(), String> {
+    let old = core.cfg.read().unwrap().clone();
+    if cfg.hotkey != old.hotkey {
+        if let Err(e) = set_hotkey(&app, &cfg.hotkey) {
+            let _ = set_hotkey(&app, &old.hotkey);
+            return Err(e);
+        }
+        *core.hotkey_error.lock().unwrap() = None;
+    }
+    if cfg.content_dirs != old.content_dirs || cfg.ocr_images != old.ocr_images || cfg.index_pdfs != old.index_pdfs {
+        core.content.configure(cfg.content_dirs.clone(), cfg.ocr_images, cfg.index_pdfs);
+    }
+    std::fs::write(&core.cfg_path, serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let look_changed = cfg.look != old.look;
+    *core.cfg.write().unwrap() = cfg.clone();
+    if look_changed {
+        let _ = app.emit("look", &cfg.look);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn pick_folder(window: WebviewWindow) -> Option<String> {
+    use tauri_plugin_dialog::DialogExt;
+    window.dialog().file().set_title("Add a folder for /img and /pdf").set_parent(&window).blocking_pick_folder().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
+}
+
+/// While the user records a new shortcut, the current one must not fire (and toggle the bar).
+#[tauri::command]
+fn hotkey_pause(app: AppHandle, core: State<'_, Arc<Core>>, on: bool) -> Result<(), String> {
+    if on {
+        app.global_shortcut().unregister_all().map_err(|e| e.to_string())
+    } else {
+        set_hotkey(&app, &core.cfg.read().unwrap().hotkey)
+    }
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, on: bool) -> Result<(), String> {
+    let al = app.autolaunch();
+    if on { al.enable() } else { al.disable() }.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn maintenance(core: State<'_, Arc<Core>>, what: String) -> Result<(), String> {
+    match what.as_str() {
+        "reindex" => core.files.rebuild(),
+        "rescan" => core.content.rescan_now(),
+        "forget" => {
+            let mut h = core.history.lock().unwrap();
+            *h = History::default();
+            std::fs::write(&core.history_path, "{}").map_err(|e| e.to_string())?;
+        }
+        "config" => actions::open(&core.cfg_path.to_string_lossy())?,
+        "github" => actions::open("https://github.com/Aayush-shrma/seek")?,
+        _ => return Err(format!("unknown: {what}")),
+    }
+    Ok(())
 }
 
 fn hide_bar(w: &WebviewWindow) {
@@ -325,7 +608,8 @@ fn toggle(app: &AppHandle) {
     if let (Some(m), Ok(size)) = (mon, w.outer_size()) {
         let (mp, ms) = (m.position(), m.size());
         let x = mp.x + (ms.width as i32 - size.width as i32) / 2;
-        let y = mp.y + ms.height as i32 * 27 / 100; // a bit below the top fifth, like Spotlight
+        let top = app.try_state::<Arc<Core>>().map(|c| c.cfg.read().unwrap().look.top()).unwrap_or(0.27);
+        let y = mp.y + (ms.height as f64 * top) as i32;
         let _ = w.set_position(PhysicalPosition::new(x, y));
     }
     let _ = w.show();
@@ -355,8 +639,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         history: Mutex::new(history),
         history_path,
         hotkey_error: Mutex::new(None),
+        update: Mutex::new(None),
         cfg_path,
-        cfg: cfg.clone(),
+        cfg: RwLock::new(cfg.clone()),
     });
     app.manage(core.clone());
 
@@ -370,25 +655,22 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         core.content.start();
     }
 
-    match cfg.hotkey.parse::<Shortcut>() {
-        Ok(s) => {
-            if let Err(e) = app.global_shortcut().register(s) {
-                *core.hotkey_error.lock().unwrap() = Some(format!("{} is taken by another app (Flow Launcher / PowerToys?): {e}", cfg.hotkey));
-            }
-        }
-        Err(e) => *core.hotkey_error.lock().unwrap() = Some(format!("Bad hotkey \"{}\": {e}", cfg.hotkey)),
+    if let Err(e) = set_hotkey(app.handle(), &cfg.hotkey) {
+        *core.hotkey_error.lock().unwrap() = Some(e);
     }
 
     let show = MenuItem::with_id(app, "show", "Show Seek", true, None::<&str>)?;
     let reindex = MenuItem::with_id(app, "reindex", "Rebuild file index", true, None::<&str>)?;
-    let settings = MenuItem::with_id(app, "settings", "Open settings file", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
     let auto = CheckMenuItem::with_id(app, "autostart", "Start at login", true, app.autolaunch().is_enabled().unwrap_or(false), None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     // the installer puts its uninstaller next to seek.exe; a build run from source has none
     let uninstaller = std::env::current_exe()?.with_file_name("uninstall.exe");
     let uninstall = MenuItem::with_id(app, "uninstall", "Uninstall Seek…", uninstaller.is_file(), None::<&str>)?;
+    let updates = MenuItem::with_id(app, "update", "Check for updates…", true, None::<&str>)?;
+    app.manage(UpdateItem(updates.clone()));
     let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&show, &reindex, &settings, &auto, &sep, &uninstall, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &reindex, &settings, &auto, &updates, &sep, &uninstall, &quit])?;
     let auto2 = auto.clone();
     TrayIconBuilder::new()
         .icon(app.default_window_icon().cloned().ok_or("no icon")?)
@@ -398,9 +680,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .on_menu_event(move |app, e| match e.id.as_ref() {
             "show" => toggle(app),
             "reindex" => app.state::<Arc<Core>>().files.rebuild(),
-            "settings" => {
-                let _ = actions::open(&app.state::<Arc<Core>>().cfg_path.to_string_lossy());
-            }
+            "settings" => open_settings(app),
             "autostart" => {
                 let al = app.autolaunch();
                 let on = al.is_enabled().unwrap_or(false);
@@ -408,6 +688,13 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = auto2.set_checked(!on);
             }
             "quit" => app.exit(0),
+            "update" => {
+                let pending = app.state::<Arc<Core>>().update.lock().unwrap().clone();
+                match pending {
+                    Some(r) if update::install(&r).is_ok() => app.exit(0),
+                    _ => open_settings_at(app, "about"),
+                }
+            }
             // its window asks whether to delete app data too; Seek quits so its files can be removed
             "uninstall" => {
                 if std::process::Command::new(&uninstaller).spawn().is_ok() {
@@ -426,6 +713,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     if let Some(w) = app.get_webview_window("main") {
         dark_frame(&w);
+    }
+    {
+        let app = app.handle().clone();
+        std::thread::spawn(move || update_loop(app));
     }
     if std::env::args().any(|a| a == "--hidden") {
         if let Some(w) = app.get_webview_window("main") {
@@ -449,8 +740,16 @@ fn main() {
         return;
     }
     tauri::Builder::default()
-        // a second launch (e.g. a desktop keybinding on Wayland running `seek`) toggles the bar
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| toggle(app)))
+        // opening Seek again (Start Menu, or Seek's own search result) shows Settings;
+        // `seek --toggle` (e.g. a desktop keybinding on Wayland) toggles the bar
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if args.iter().any(|a| a == "--toggle") {
+                toggle(app)
+            } else {
+                open_settings(app)
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, Some(vec!["--hidden"])))
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
@@ -472,9 +771,9 @@ fn main() {
                 responder.respond(res.unwrap());
             });
         })
-        .invoke_handler(tauri::generate_handler![search, act, resize, hide, info])
+        .invoke_handler(tauri::generate_handler![search, act, resize, hide, info, settings_get, settings_save, pick_folder, hotkey_pause, set_autostart, maintenance, frame_style, look_get, update_check, update_install])
         .on_window_event(|w, e| {
-            if let (WindowEvent::Focused(false), Some(w)) = (e, w.app_handle().get_webview_window("main")) {
+            if let (WindowEvent::Focused(false), Some(w)) = (e, w.app_handle().get_webview_window("main").filter(|_| w.label() == "main")) {
                 hide_bar(&w);
             }
         })

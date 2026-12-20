@@ -12,8 +12,9 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub const IMG_EXT: &[&str] = &["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp"];
@@ -23,11 +24,25 @@ const RESCAN_EVERY: Duration = Duration::from_secs(30 * 60);
 pub struct Content {
     db: PathBuf,
     search_conn: Mutex<Option<Connection>>,
-    pub roots: Vec<PathBuf>,
+    roots: RwLock<Vec<PathBuf>>,
     pub status: Mutex<String>,
-    ocr: bool,
-    pdf: bool,
+    ocr: AtomicBool,
+    pdf: AtomicBool,
     watchers: Mutex<Vec<notify::RecommendedWatcher>>,
+    /// Wakes the indexer; set once it runs.
+    tx: Mutex<Option<Sender<PathBuf>>>,
+    /// Folders or switches changed: do a full pass as soon as the current one ends.
+    rescan: AtomicBool,
+}
+
+/// The folders to read, plus Game Bar's capture folder (screenshots land in Videos\Captures).
+fn with_captures(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    if let Some(cap) = dirs::video_dir().map(|v| v.join("Captures")).filter(|c| c.is_dir()) {
+        if !roots.iter().any(|r| cap.starts_with(r)) {
+            roots.push(cap);
+        }
+    }
+    roots
 }
 
 pub struct Hit {
@@ -154,15 +169,45 @@ fn skipped(p: &Path) -> bool {
 }
 
 impl Content {
-    pub fn new(db: PathBuf, mut roots: Vec<PathBuf>, ocr: bool, pdf: bool) -> Content {
-        // Game Bar saves screenshots to Videos\Captures
-        if let Some(cap) = dirs::video_dir().map(|v| v.join("Captures")).filter(|c| c.is_dir()) {
-            if !roots.iter().any(|r| cap.starts_with(r)) {
-                roots.push(cap);
-            }
-        }
+    pub fn new(db: PathBuf, roots: Vec<PathBuf>, ocr: bool, pdf: bool) -> Content {
         // migrates the schema before the indexer thread opens its own connection
-        Content { search_conn: Mutex::new(open_db(&db).ok()), db, roots, status: Mutex::new("Reading text in images and PDFs…".into()), ocr, pdf, watchers: Default::default() }
+        Content {
+            search_conn: Mutex::new(open_db(&db).ok()),
+            db,
+            roots: RwLock::new(with_captures(roots)),
+            status: Mutex::new("Reading text in images and PDFs…".into()),
+            ocr: AtomicBool::new(ocr),
+            pdf: AtomicBool::new(pdf),
+            watchers: Default::default(),
+            tx: Default::default(),
+            rescan: AtomicBool::new(false),
+        }
+    }
+
+    fn kinds(&self) -> (bool, bool) {
+        (self.ocr.load(Relaxed), self.pdf.load(Relaxed))
+    }
+
+    /// New folders or switches from Settings, applied without a restart. Files no longer covered drop out on the next pass.
+    pub fn configure(self: &Arc<Self>, roots: Vec<PathBuf>, ocr: bool, pdf: bool) {
+        *self.roots.write().unwrap() = with_captures(roots);
+        self.ocr.store(ocr, Relaxed);
+        self.pdf.store(pdf, Relaxed);
+        if self.tx.lock().unwrap().is_none() {
+            if ocr || pdf {
+                self.start();
+            }
+            return;
+        }
+        self.watch();
+        self.rescan_now();
+    }
+
+    pub fn rescan_now(&self) {
+        self.rescan.store(true, Relaxed);
+        if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+            let _ = tx.send(PathBuf::new()); // empty path = wake up
+        }
     }
 
     /// Empty `q` lists the newest files that have text.
@@ -210,25 +255,33 @@ impl Content {
     /// Watch the folders and run the indexer in the background.
     pub fn start(self: &Arc<Self>) {
         let (tx, rx) = mpsc::channel::<PathBuf>();
-        let (ocr, pdf) = (self.ocr, self.pdf);
-        for root in &self.roots {
+        *self.tx.lock().unwrap() = Some(tx);
+        self.watch();
+        let me = self.clone();
+        std::thread::spawn(move || me.run(rx));
+    }
+
+    /// (Re)create one watcher per folder; each sends image/PDF paths (the indexer checks the switches).
+    fn watch(&self) {
+        let Some(tx) = self.tx.lock().unwrap().clone() else { return };
+        let mut ws = self.watchers.lock().unwrap();
+        ws.clear();
+        for root in self.roots.read().unwrap().iter() {
             let tx = tx.clone();
             let w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
                 let Ok(ev) = res else { return };
                 if matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)) {
-                    for p in ev.paths.into_iter().filter(|p| kind_of(p, ocr, pdf).is_some() && !skipped(p)) {
+                    for p in ev.paths.into_iter().filter(|p| kind_of(p, true, true).is_some() && !skipped(p)) {
                         let _ = tx.send(p);
                     }
                 }
             });
             if let Ok(mut w) = w {
                 if w.watch(root, RecursiveMode::Recursive).is_ok() {
-                    self.watchers.lock().unwrap().push(w);
+                    ws.push(w);
                 }
             }
         }
-        let me = self.clone();
-        std::thread::spawn(move || me.run(rx));
     }
 
     fn run(&self, rx: Receiver<PathBuf>) {
@@ -238,12 +291,17 @@ impl Content {
             return;
         };
         loop {
+            self.rescan.store(false, Relaxed);
             if let Err(e) = self.pass(&c, &rx) {
                 self.set_status(format!("Content index error: {e}"));
+            }
+            if self.rescan.load(Relaxed) {
+                continue; // settings changed during that pass
             }
             let deadline = Instant::now() + RESCAN_EVERY;
             loop {
                 match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(p) if p.as_os_str().is_empty() => break,
                     Ok(p) => self.index_new(&c, &rx, p),
                     Err(RecvTimeoutError::Timeout) => break,
                     Err(RecvTimeoutError::Disconnected) => return,
@@ -267,7 +325,8 @@ impl Content {
     /// Read one file if it is new or changed since last time; drop it from the index if it's gone.
     fn index_one(&self, c: &Connection, p: &Path, known: Option<i64>) -> rusqlite::Result<()> {
         let ps = p.to_string_lossy().to_string();
-        let Some(kind) = kind_of(p, self.ocr, self.pdf) else { return Ok(()) };
+        let (ocr, pdf) = self.kinds();
+        let Some(kind) = kind_of(p, ocr, pdf) else { return Ok(()) };
         let md = match std::fs::metadata(p) {
             Ok(md) if md.is_file() => md,
             _ => {
@@ -306,13 +365,15 @@ impl Content {
         };
         let mut todo = vec![];
         let mut seen = HashSet::new();
-        for root in &self.roots {
+        let (ocr, pdf) = self.kinds();
+        let roots = self.roots.read().unwrap().clone();
+        for root in &roots {
             let walk = jwalk::WalkDir::new(root).skip_hidden(true).process_read_dir(|_, _, _, children| {
                 children.retain(|c| c.as_ref().is_ok_and(|e| !(e.file_type.is_dir() && SKIP_DIRS.contains(&e.file_name.to_string_lossy().to_lowercase().as_str()))))
             });
             for e in walk.into_iter().flatten().filter(|e| e.file_type.is_file()) {
                 let p = e.path();
-                if kind_of(&p, self.ocr, self.pdf).is_none() {
+                if kind_of(&p, ocr, pdf).is_none() {
                     continue;
                 }
                 let Ok(md) = e.metadata() else { continue };
@@ -330,7 +391,10 @@ impl Content {
         todo.sort_by_key(|(m, _)| -m); // recent screenshots are the ones people search for
         let total = todo.len();
         for (n, (_, p)) in todo.into_iter().enumerate() {
-            for fresh in rx.try_iter().collect::<HashSet<_>>() {
+            if self.rescan.load(Relaxed) {
+                return Ok(()); // folders changed: start over with the new ones
+            }
+            for fresh in rx.try_iter().filter(|p| !p.as_os_str().is_empty()).collect::<HashSet<_>>() {
                 let _ = self.index_one(c, &fresh, None);
             }
             self.set_status(format!("Reading text: {}/{} — {}", n + 1, total, p.file_name().unwrap_or_default().to_string_lossy()));
