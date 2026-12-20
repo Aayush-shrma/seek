@@ -67,13 +67,21 @@ Data lives in `%APPDATA%\dev.seek.launcher` (Windows) or `~/.local/share/dev.see
 
 ## Build
 
-Windows (MinGW toolchain, as on this PC):
+Windows (MSVC or MinGW toolchain):
 
 ```
 cargo build --release
+powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-The binary lands in `C:\Users\<you>\.cache\seek-target\release\seek.exe` (see `.cargo/config.toml`; MinGW's dlltool breaks on the spaces in this folder name). Use *Start at login* in the tray menu to autostart it.
+`install.ps1` copies the build to `%LOCALAPPDATA%\Programs\Seek`, starts it at login and turns off Flow Launcher's autostart (it reads the build folder from `cargo metadata`). Skip it to just run `target\release\seek.exe`.
+
+With the MinGW toolchain, the project path must not contain spaces (MinGW's dlltool breaks on them). If it does, point the build elsewhere with a local, untracked `.cargo/config.toml`:
+
+```toml
+[build]
+target-dir = "C:/Users/<you>/.cache/seek-target"
+```
 
 Linux (Debian/Ubuntu):
 
@@ -85,3 +93,7 @@ cargo build --release
 On Wayland, global hotkeys can't be grabbed by apps: bind a key in your desktop's keyboard settings to run `seek`. A second launch toggles the bar.
 
 Tests: `cargo test`
+
+## License
+
+[MIT](LICENSE). The `/img` and `/pdf` design credits [gyotaku](https://github.com/xevrion/gyotaku) (see Credits); no gyotaku code is included.

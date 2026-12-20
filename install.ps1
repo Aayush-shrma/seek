@@ -2,7 +2,9 @@
 # Rerun after `cargo build --release` to update the installed copy.
 $ErrorActionPreference = 'Stop'
 
-$build = Join-Path $env:USERPROFILE '.cache\seek-target\release'   # see .cargo/config.toml
+# wherever cargo puts builds (target\ by default, or a target-dir from .cargo/config.toml)
+$meta  = cargo metadata --format-version 1 --no-deps --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml') | ConvertFrom-Json
+$build = Join-Path $meta.target_directory 'release'
 $dest  = Join-Path $env:LOCALAPPDATA 'Programs\Seek'
 $run   = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
