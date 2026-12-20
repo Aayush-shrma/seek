@@ -1,0 +1,27 @@
+# Push a tag like v0.1.1 to build Seek-setup.exe and attach it to a GitHub release.
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: npx --yes @tauri-apps/cli@2 build --bundles nsis
+      - name: Attach installer to the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $setup = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
+          # fixed name, so releases/latest/download/Seek-setup.exe always points at the newest one
+          Copy-Item $setup.FullName Seek-setup.exe
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -ne 0) { gh release create $env:TAG --title "Seek $env:TAG" --generate-notes }
+          gh release upload $env:TAG Seek-setup.exe --clobber
