@@ -325,4 +325,11 @@ listen('shown', async () => {
   renderFoot();
 });
 
+// theme, shape and size from Settings, live
+let look = null;
+const paint = (l) => { look = l; SeekThemes.apply(l, invoke); };
+invoke('look_get').then(paint).catch(() => {});
+listen('look', (e) => paint(e.payload));
+SeekThemes.follow(() => look, invoke);
+
 invoke('info').then((i) => { info = i; document.documentElement.classList.add(i.os); render(); });

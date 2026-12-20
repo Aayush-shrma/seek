@@ -52,22 +52,16 @@ Seek learns from what you pick: if you type `power` and open PowerShell, then `p
 
 ## Settings
 
-Tray icon → *Open settings file* (or type `seek settings`). Restart Seek after editing.
+Open Seek from its own search results (type `seek` or `settings`), from the Start Menu, or from the tray icon → *Settings…*. Changes apply right away:
 
-```json
-{
-  "hotkey": "Alt+Space",
-  "content_dirs": ["C:\\Users\\you\\Desktop", "..."],
-  "ocr_images": true,
-  "index_pdfs": true,
-  "web_search": "https://www.google.com/search?q=",
-  "max_results": 40
-}
-```
+- **Shortcut:** click the keys and press a new combination. If another app already owns it, Seek says so and keeps the old one.
+- **Folders to watch** for `/img` and `/pdf`: add or remove folders; removing one drops its text from the index. Game Bar's `Videos\Captures` is always included. Switch image or PDF reading off entirely.
+- **Start with Windows**, **web search engine** (Google, DuckDuckGo, Bing, Brave, Perplexity, ChatGPT), number of results.
+- **Appearance:** 11 themes (or follow Windows' light/dark), any accent colour, corner shape, bar size and position, animations on/off, with a live preview.
+- **Updates:** check now, check automatically (at launch and hourly), and optionally install by itself while Seek isn't in use. The tray menu offers an update when one is found.
+- **Index and data:** rebuild the file index, forget learned results, open the settings file (`config.json`).
 
-`content_dirs` are the folders scanned for text inside images and PDFs (default: Desktop, Documents, Downloads, Pictures, OneDrive). The file-name index always covers every fixed drive.
-
-**Alt+Space is taken by Flow Launcher / PowerToys Run.** Quit them (or change their hotkey) before starting Seek, or set another hotkey here.
+**Alt+Space is taken by Flow Launcher / PowerToys Run.** Quit them (or change their hotkey) before starting Seek, or pick another shortcut in Settings.
 
 ## How it works
 
@@ -108,7 +102,7 @@ sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
 cargo build --release
 ```
 
-On Wayland, global hotkeys can't be grabbed by apps: bind a key in your desktop's keyboard settings to run `seek`. A second launch toggles the bar.
+On Wayland, global hotkeys can't be grabbed by apps: bind a key in your desktop's keyboard settings to run `seek --toggle`.
 
 Tests: `cargo test`
 
