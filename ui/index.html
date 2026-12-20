@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Seek</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="box" id="box">
+    <div class="bar">
+      <div class="field">
+        <div id="ghost" aria-hidden="true"></div>
+        <input id="q" type="text" spellcheck="false" autocomplete="off" placeholder="Search apps, files, /img, /pdf, math, > command…" aria-label="Search" />
+      </div>
+      <svg class="glass" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg>
+    </div>
+    <div id="list" role="listbox" aria-label="Results" hidden></div>
+    <div id="foot" hidden><span id="status"></span><span id="hints"></span></div>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

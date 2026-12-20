@@ -1,0 +1,3 @@
+[build]
+# MinGW dlltool breaks on spaces in paths, and this folder name has spaces
+target-dir = "C:/Users/Aayus/.cache/seek-target"
