@@ -1,0 +1,87 @@
+# Seek
+
+One search bar for everything: apps, every file and folder on your drives, the text inside images (OCR) and PDFs, plus math, web search, shell commands and system commands.
+Press **Alt+Space**. Runs on Windows and Linux (Tauri: Rust backend + HTML UI).
+
+## What you can type
+
+| Type | Does |
+|---|---|
+| `chrome`, `vsc`, `report` | Apps (fuzzy, so `vsc` finds Visual Studio Code) and files/folders by name. Several words = all must match. |
+| `/img invoice total` | Images whose **text inside** contains those words (OCR) |
+| `/pdf quarterly revenue` | PDFs whose **text inside** contains those words |
+| `2*(3+4)`, `sqrt(2)^2` | Calculator; Enter copies the result |
+| `> ipconfig` | Runs a command in a terminal |
+| `g rust tauri` | Web search (also always the last result) |
+| `github.com` | Opens the URL |
+| `lock`, `sleep`, `restart`, `empty recycle bin` | System commands (dangerous ones ask for a second Enter) |
+| `/` | Lists the prefix commands |
+
+The more you open something, the higher it ranks.
+
+## Keys and mouse
+
+| Key | Action |
+|---|---|
+| Enter / click | Open |
+| Ctrl+Enter / Ctrl+click | Open containing folder |
+| Ctrl+Shift+Enter | Run as administrator (pkexec on Linux) |
+| Shift+Enter / Shift+click / right-click / → | Actions menu: open, run as admin, open folder, terminal here, open with…, copy path, copy name, properties, move to Recycle Bin |
+| Alt+1…9 | Pick the result (or action) with that number |
+| Ctrl+C | Copy path of the selected result |
+| ← / Esc | Leave the actions menu; Esc again clears, then hides |
+| Tab on a `/` hint | Autocomplete the command |
+
+## Settings
+
+Tray icon → *Open settings file* (or type `seek settings`). Restart Seek after editing.
+
+```json
+{
+  "hotkey": "Alt+Space",
+  "content_dirs": ["C:\\Users\\you\\Desktop", "..."],
+  "ocr_images": true,
+  "index_pdfs": true,
+  "web_search": "https://www.google.com/search?q=",
+  "max_results": 40
+}
+```
+
+`content_dirs` are the folders scanned for text inside images and PDFs (default: Desktop, Documents, Downloads, Pictures, OneDrive). The file-name index always covers every fixed drive.
+
+**Alt+Space is taken by Flow Launcher / PowerToys Run.** Quit them (or change their hotkey) before starting Seek, or set another hotkey here.
+
+## How it works
+
+- **File names:** every fixed drive is walked once in parallel (about a minute the first time), then kept as one packed name buffer, cached to disk, and searched with a SIMD substring scan, so search is instant. A file watcher adds and removes files live; *Rebuild file index* in the tray does a full rescan.
+- **Images:** Windows' built-in OCR engine (no download). Linux uses `tesseract`, so install it (`sudo apt install tesseract-ocr`).
+- **PDFs:** text layer via `pdf-extract`, read in a child process with a 30 s timeout so a broken PDF can't stall indexing. Scanned PDFs with no text layer aren't covered yet.
+- **Text search** (`/img`, `/pdf`): a SQLite FTS5 index with the trigram tokenizer, so any part of a word matches (`nutsmp` finds `donutsmp.net`); terms under 3 letters fall back to `LIKE`. `/img` or `/pdf` alone lists the newest ones.
+- **New files show up in seconds:** the content folders (plus Game Bar's `Videos\Captures`) are watched, so a new screenshot or downloaded PDF is read about 1.5 s after it's saved. Backlogs are read newest first, at background priority, with a full rescan every 30 minutes.
+
+## Credits
+
+The `/img` and `/pdf` search design — trigram full-text index, short-term fallback, watching screenshot folders and indexing newest first — follows [gyotaku](https://github.com/xevrion/gyotaku) by [xevrion](https://github.com/xevrion), a screenshot search tool. gyotaku is GPL-3.0; Seek reimplements the ideas and contains none of its code. Seek uses Windows' own OCR engine where gyotaku runs PaddleOCR models.
+
+Data lives in `%APPDATA%\dev.seek.launcher` (Windows) or `~/.local/share/dev.seek.launcher` (Linux).
+
+## Build
+
+Windows (MinGW toolchain, as on this PC):
+
+```
+cargo build --release
+```
+
+The binary lands in `C:\Users\<you>\.cache\seek-target\release\seek.exe` (see `.cargo/config.toml`; MinGW's dlltool breaks on the spaces in this folder name). Use *Start at login* in the tray menu to autostart it.
+
+Linux (Debian/Ubuntu):
+
+```
+sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev build-essential tesseract-ocr
+cargo build --release
+```
+
+On Wayland, global hotkeys can't be grabbed by apps: bind a key in your desktop's keyboard settings to run `seek`. A second launch toggles the bar.
+
+Tests: `cargo test`
