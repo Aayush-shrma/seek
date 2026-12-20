@@ -56,7 +56,7 @@ Tray icon → *Open settings file* (or type `seek settings`). Restart Seek after
 - **File names:** every fixed drive is walked once in parallel (about a minute the first time), then kept as one packed name buffer, cached to disk, and searched with a SIMD substring scan, so search is instant. A file watcher adds and removes files live; *Rebuild file index* in the tray does a full rescan.
 - **Images:** Windows' built-in OCR engine (no download). Linux uses `tesseract`, so install it (`sudo apt install tesseract-ocr`).
 - **PDFs:** text layer via `pdf-extract`, read in a child process with a 30 s timeout so a broken PDF can't stall indexing. Scanned PDFs with no text layer aren't covered yet.
-- **Text search** (`/img`, `/pdf`): a SQLite FTS5 index with the trigram tokenizer, so any part of a word matches (`nutsmp` finds `donutsmp.net`); terms under 3 letters fall back to `LIKE`. `/img` or `/pdf` alone lists the newest ones.
+- **Text search** (`/img`, `/pdf`): a SQLite FTS5 index with the trigram tokenizer, so any part of a word matches (`ghtwat` finds `brightwater.io`); terms under 3 letters fall back to `LIKE`. `/img` or `/pdf` alone lists the newest ones.
 - **New files show up in seconds:** the content folders (plus Game Bar's `Videos\Captures`) are watched, so a new screenshot or downloaded PDF is read about 1.5 s after it's saved. Backlogs are read newest first, at background priority, with a full rescan every 30 minutes.
 
 ## Credits

@@ -427,10 +427,10 @@ mod tests {
             c.execute_batch("CREATE TABLE files(path TEXT PRIMARY KEY, mtime INTEGER, kind TEXT);
                 CREATE VIRTUAL TABLE docs USING fts5(path UNINDEXED, kind UNINDEXED, body, tokenize='unicode61 remove_diacritics 2');").unwrap();
             c.execute("INSERT INTO files VALUES(?1, 5, 'pdf')", [&me]).unwrap();
-            c.execute("INSERT INTO docs(path, kind, body) VALUES(?1, 'pdf', 'Invoice number 4471 for donutsmp.net Acme Corp')", [&me]).unwrap();
+            c.execute("INSERT INTO docs(path, kind, body) VALUES(?1, 'pdf', 'Invoice number 4471 for brightwater.io Acme Corp')", [&me]).unwrap();
         }
         let ct = Content::new(db.clone(), vec![], true, true);
-        assert_eq!(ct.search("nutsmp", "pdf", 10).len(), 1, "substring inside a word");
+        assert_eq!(ct.search("ghtwat", "pdf", 10).len(), 1, "substring inside a word");
         assert_eq!(ct.search("ACME invo", "pdf", 10).len(), 1, "case-insensitive, several terms");
         assert_eq!(ct.search("acme 44", "pdf", 10).len(), 1, "short term via LIKE");
         assert_eq!(ct.search("44", "pdf", 10).len(), 1, "only short terms");
@@ -438,7 +438,7 @@ mod tests {
         assert!(ct.search("acme", "img", 10).is_empty());
         assert!(ct.search("\" OR ( NEAR %_", "pdf", 10).is_empty(), "hostile input is literal");
         assert_eq!(ct.search("", "pdf", 10).len(), 1, "empty query lists newest");
-        assert!(ct.search("donut", "pdf", 10)[0].snippet.contains("«donut»smp"));
+        assert!(ct.search("bright", "pdf", 10)[0].snippet.contains("«bright»water"));
         drop(ct);
         let _ = std::fs::remove_file(db);
     }
