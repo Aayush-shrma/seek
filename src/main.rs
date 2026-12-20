@@ -62,13 +62,37 @@ struct Item {
     confirm: bool,
 }
 
+/// What the user opens: overall, and per typed query, so "power" learns to mean PowerShell.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)] // so a v1 file (a bare map) falls through to the old format
+struct History {
+    #[serde(default)]
+    opens: HashMap<String, u32>,
+    /// query → target → times picked. shortcut: grows with every distinct query; prune old ones if it ever gets big
+    #[serde(default)]
+    picks: HashMap<String, HashMap<String, u32>>,
+}
+
+impl History {
+    fn load(s: &str) -> Self {
+        // v1 files were just the `opens` map
+        serde_json::from_str(s).ok().or_else(|| serde_json::from_str(s).ok().map(|opens| History { opens, ..Default::default() })).unwrap_or_default()
+    }
+
+    /// Ranking boost for `key` while `lq` is typed: picks made with a related query (one a prefix of the other) count most.
+    fn boost(&self, lq: &str, key: &str) -> i32 {
+        let picked: u32 = self.picks.iter().filter(|(sq, _)| sq.starts_with(lq) || (sq.len() >= 2 && lq.starts_with(sq.as_str()))).filter_map(|(_, m)| m.get(key)).sum();
+        60 * picked.min(5) as i32 + 8 * self.opens.get(key).copied().unwrap_or(0).min(8) as i32
+    }
+}
+
 struct Core {
     cfg: Config,
     cfg_path: PathBuf,
     files: Arc<files::Files>,
     content: Arc<content::Content>,
     apps: RwLock<Vec<apps::App>>,
-    history: Mutex<HashMap<String, u32>>,
+    history: Mutex<History>,
     history_path: PathBuf,
     hotkey_error: Mutex<Option<String>>,
 }
@@ -80,15 +104,11 @@ fn item(kind: &str, title: impl Into<String>, sub: impl Into<String>, path: impl
 const COMMANDS: &[(&str, &str)] = &[
     ("/img ", "Search text inside images (OCR)"),
     ("/pdf ", "Search text inside PDFs"),
-    ("> ", "Run a shell command"),
+    ("> ", "Run a PowerShell command"),
     ("g ", "Search the web"),
 ];
 
 impl Core {
-    fn boost(&self, key: &str) -> i32 {
-        self.history.lock().unwrap().get(key).map(|n| 25 * (*n).min(8) as i32).unwrap_or(0)
-    }
-
     /// `with_files: false` answers instantly (apps, calc, commands); the UI then asks again with files.
     fn search(&self, raw: &str, with_files: bool) -> Vec<Item> {
         let q = raw.trim();
@@ -120,7 +140,7 @@ impl Core {
         }
         if let Some(cmd) = raw.trim_start().strip_prefix('>') {
             let cmd = cmd.trim();
-            return vec![item("shell", if cmd.is_empty() { "Type a command to run" } else { cmd }, "Run in terminal", cmd, 0)];
+            return vec![item("shell", if cmd.is_empty() { "Type a command to run" } else { cmd }, if cfg!(windows) { "Run in PowerShell" } else { "Run in terminal" }, cmd, 0)];
         }
         if let Some(w) = raw.trim_start().strip_prefix("g ") {
             return vec![item("web", format!("Search the web for \"{}\"", w.trim()), self.cfg.web_search.clone(), format!("{}{}", self.cfg.web_search, actions::url_encode(w.trim())), 0)];
@@ -128,6 +148,7 @@ impl Core {
 
         let mut out = vec![];
         let lq = q.to_lowercase();
+        let hist = self.history.lock().unwrap();
         if let Some(v) = calc::eval(q) {
             out.push(item("calc", calc::fmt(v), "Enter to copy the result", calc::fmt(v), 10_000));
         }
@@ -137,7 +158,9 @@ impl Core {
         }
         for a in self.apps.read().unwrap().iter() {
             if let Some(s) = apps::score(&a.lname, &lq) {
-                out.push(item("app", &a.name, "", &a.target, 300 + s + self.boost(&a.target)));
+                // apps beat files only on a real match; scattered letters ("goon" in "pgAdmin documentation") don't
+                let base = if s > 70 { 300 } else { 0 };
+                out.push(item("app", &a.name, "", &a.target, base + s + hist.boost(&lq, &a.target)));
             }
         }
         for (title, id, confirm) in actions::SYSTEM {
@@ -155,7 +178,7 @@ impl Core {
             let p = h.path.to_string_lossy().to_string();
             let sub = h.path.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
             let name = h.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.clone());
-            let b = self.boost(&p);
+            let b = hist.boost(&lq, &p);
             out.push(item(if h.dir { "dir" } else { "file" }, name, sub, p, h.score + b));
         }
         out.sort_by_key(|i| -i.score);
@@ -167,9 +190,13 @@ impl Core {
         out
     }
 
-    fn remember(&self, key: &str) {
+    fn remember(&self, key: &str, q: &str) {
         let mut h = self.history.lock().unwrap();
-        *h.entry(key.to_string()).or_default() += 1;
+        *h.opens.entry(key.to_string()).or_default() += 1;
+        let q = q.trim().to_lowercase();
+        if !q.is_empty() && !q.starts_with(['/', '>']) {
+            *h.picks.entry(q).or_default().entry(key.to_string()).or_default() += 1;
+        }
         if let Ok(s) = serde_json::to_string(&*h) {
             let _ = std::fs::write(&self.history_path, s);
         }
@@ -182,7 +209,8 @@ async fn search(core: State<'_, Arc<Core>>, q: String, files: bool) -> Result<Ve
 }
 
 #[tauri::command]
-async fn act(app: AppHandle, core: State<'_, Arc<Core>>, item: Item, action: String) -> Result<(), String> {
+async fn act(app: AppHandle, core: State<'_, Arc<Core>>, item: Item, action: String, q: Option<String>) -> Result<(), String> {
+    let q = q.unwrap_or_default();
     let p = item.path.as_str();
     let r = match (action.as_str(), item.kind.as_str()) {
         ("open", "calc") | ("copy", _) => actions::copy(p),
@@ -193,11 +221,11 @@ async fn act(app: AppHandle, core: State<'_, Arc<Core>>, item: Item, action: Str
         },
         ("open", "shell") => actions::terminal(&dirs::home_dir().unwrap_or_default(), Some(p)),
         ("open", _) => {
-            core.remember(p);
+            core.remember(p, &q);
             actions::open(p)
         }
         ("admin", _) => {
-            core.remember(p);
+            core.remember(p, &q);
             actions::run_admin(p)
         }
         ("folder", _) => actions::reveal(p),
@@ -220,7 +248,7 @@ async fn act(app: AppHandle, core: State<'_, Arc<Core>>, item: Item, action: Str
     };
     if r.is_ok() {
         if let Some(w) = app.get_webview_window("main") {
-            let _ = w.hide();
+            hide_bar(&w);
         }
     }
     r
@@ -233,7 +261,7 @@ fn resize(window: WebviewWindow, h: f64) {
 
 #[tauri::command]
 fn hide(window: WebviewWindow) {
-    let _ = window.hide();
+    hide_bar(&window);
 }
 
 #[tauri::command]
@@ -266,12 +294,32 @@ fn dark_frame(w: &WebviewWindow) {
     }
 }
 
+fn hide_bar(w: &WebviewWindow) {
+    let _ = w.hide();
+    webview_memory(w, true);
+}
+
+/// While hidden, WebView2 may drop caches and trim its processes (~175 MB → a fraction); normal again when shown.
+fn webview_memory(w: &WebviewWindow, low: bool) {
+    #[cfg(windows)]
+    let _ = w.with_webview(move |wv| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::*;
+        use windows_core::Interface;
+        if let Ok(v) = wv.controller().CoreWebView2().and_then(|c| c.cast::<ICoreWebView2_19>()) {
+            let _ = v.SetMemoryUsageTargetLevel(if low { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL });
+        }
+    });
+    #[cfg(not(windows))]
+    let _ = (w, low);
+}
+
 fn toggle(app: &AppHandle) {
     let Some(w) = app.get_webview_window("main") else { return };
     if w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false) {
-        let _ = w.hide();
+        hide_bar(&w);
         return;
     }
+    webview_memory(&w, false);
     // open on the monitor the mouse is on, a fifth of the way down
     let mon = app.cursor_position().ok().and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten()).or_else(|| w.primary_monitor().ok().flatten());
     if let (Some(m), Ok(size)) = (mon, w.outer_size()) {
@@ -298,7 +346,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let cfg: Config = std::fs::read_to_string(&cfg_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let _ = std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)?); // writes defaults / fills new keys
     let history_path = data_dir.join("history.json");
-    let history = std::fs::read_to_string(&history_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let history = History::load(&std::fs::read_to_string(&history_path).unwrap_or_default());
 
     let core = Arc::new(Core {
         files: files::Files::new(data_dir.join("files.idx")),
@@ -336,8 +384,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let settings = MenuItem::with_id(app, "settings", "Open settings file", true, None::<&str>)?;
     let auto = CheckMenuItem::with_id(app, "autostart", "Start at login", true, app.autolaunch().is_enabled().unwrap_or(false), None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    // the installer puts its uninstaller next to seek.exe; a build run from source has none
+    let uninstaller = std::env::current_exe()?.with_file_name("uninstall.exe");
+    let uninstall = MenuItem::with_id(app, "uninstall", "Uninstall Seek…", uninstaller.is_file(), None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&show, &reindex, &settings, &auto, &sep, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &reindex, &settings, &auto, &sep, &uninstall, &quit])?;
     let auto2 = auto.clone();
     TrayIconBuilder::new()
         .icon(app.default_window_icon().cloned().ok_or("no icon")?)
@@ -357,6 +408,12 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = auto2.set_checked(!on);
             }
             "quit" => app.exit(0),
+            // its window asks whether to delete app data too; Seek quits so its files can be removed
+            "uninstall" => {
+                if std::process::Command::new(&uninstaller).spawn().is_ok() {
+                    app.exit(0);
+                }
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, e| {
@@ -369,6 +426,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     if let Some(w) = app.get_webview_window("main") {
         dark_frame(&w);
+    }
+    if std::env::args().any(|a| a == "--hidden") {
+        if let Some(w) = app.get_webview_window("main") {
+            webview_memory(&w, true);
+        }
     }
     if !std::env::args().any(|a| a == "--hidden") {
         toggle(app.handle());
@@ -412,11 +474,26 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![search, act, resize, hide, info])
         .on_window_event(|w, e| {
-            if let WindowEvent::Focused(false) = e {
-                let _ = w.hide();
+            if let (WindowEvent::Focused(false), Some(w)) = (e, w.app_handle().get_webview_window("main")) {
+                hide_bar(&w);
             }
         })
         .setup(setup)
         .run(tauri::generate_context!())
         .expect("error while running Seek");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn learns_per_query() {
+        let mut h = History::load(r#"{"C:\\x.exe": 3}"#);
+        assert_eq!(h.opens["C:\\x.exe"], 3, "v1 history still loads");
+        h.picks.entry("power".into()).or_default().insert("pwsh".into(), 2);
+        assert!(h.boost("pow", "pwsh") > h.boost("pow", "pptx"), "a prefix of the picked query");
+        assert!(h.boost("powershell", "pwsh") > 0, "a longer query");
+        assert_eq!(h.boost("chrome", "pwsh"), 0, "unrelated query");
+    }
 }

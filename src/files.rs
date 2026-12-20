@@ -21,8 +21,10 @@ const NOISE: &[&[u8]] = &[
 
 #[derive(Default)]
 pub struct Index {
-    names: Vec<u8>,
-    lower: Vec<u8>, // shortcut: ASCII-only lowercasing, so non-Latin names match case-sensitively
+    /// Every name, lowercased (shortcut: ASCII only, so non-Latin names match case-sensitively).
+    lower: Vec<u8>,
+    /// One bit per byte of `lower`: was an ASCII capital. Rebuilds real names for display at 1/8 the cost of a copy.
+    upper: Vec<u64>,
     starts: Vec<u32>,
     parent: Vec<u32>,
     dir: Vec<bool>,
@@ -37,28 +39,52 @@ fn child_pen(parent_pen: i32, parent_lname: &[u8]) -> i32 {
 }
 
 impl Index {
+    /// Drop the spare capacity left by growing (up to half of each array).
+    fn shrink(&mut self) {
+        self.lower.shrink_to_fit();
+        self.upper.shrink_to_fit();
+        self.starts.shrink_to_fit();
+        self.parent.shrink_to_fit();
+        self.dir.shrink_to_fit();
+        self.pen.shrink_to_fit();
+    }
+
     fn push(&mut self, name: &str, parent: u32, dir: bool) -> u32 {
         let id = self.starts.len() as u32;
-        self.names.push(0);
         self.lower.push(0);
-        self.starts.push(self.names.len() as u32);
-        self.names.extend_from_slice(name.as_bytes());
-        self.lower.extend(name.bytes().map(|b| b.to_ascii_lowercase()));
+        self.starts.push(self.lower.len() as u32);
+        for b in name.bytes() {
+            self.push_byte(b);
+        }
         self.parent.push(parent);
         self.dir.push(dir);
         let pen = if parent == NONE { 0 } else { child_pen(self.pen[parent as usize], self.lname(parent)) };
         self.pen.push(pen);
         id
     }
+    fn push_byte(&mut self, b: u8) {
+        let at = self.lower.len();
+        if at / 64 >= self.upper.len() {
+            self.upper.push(0);
+        }
+        if b.is_ascii_uppercase() {
+            self.upper[at / 64] |= 1 << (at % 64);
+        }
+        self.lower.push(b.to_ascii_lowercase());
+    }
+    /// Original bytes of `lower[range]`.
+    fn cased(&self, r: std::ops::Range<usize>) -> Vec<u8> {
+        r.map(|at| if self.upper[at / 64] >> (at % 64) & 1 == 1 { self.lower[at].to_ascii_uppercase() } else { self.lower[at] }).collect()
+    }
     pub fn len(&self) -> usize {
         self.starts.len()
     }
     fn end(&self, i: usize) -> usize {
-        self.starts.get(i + 1).map(|&n| n as usize - 1).unwrap_or(self.names.len())
+        self.starts.get(i + 1).map(|&n| n as usize - 1).unwrap_or(self.lower.len())
     }
-    fn name(&self, i: u32) -> &str {
+    fn name(&self, i: u32) -> String {
         let i = i as usize;
-        std::str::from_utf8(&self.names[self.starts[i] as usize..self.end(i)]).unwrap_or("?")
+        String::from_utf8(self.cased(self.starts[i] as usize..self.end(i))).unwrap_or_else(|_| "?".into())
     }
     fn lname(&self, i: u32) -> &[u8] {
         let i = i as usize;
@@ -102,8 +128,10 @@ impl Index {
     fn save(&self, path: &Path) -> std::io::Result<()> {
         let mut w = BufWriter::new(std::fs::File::create(path)?);
         w.write_all(b"SEEK1")?;
-        w.write_all(&(self.names.len() as u64).to_le_bytes())?;
-        w.write_all(&self.names)?;
+        w.write_all(&(self.lower.len() as u64).to_le_bytes())?;
+        for chunk in (0..self.lower.len()).step_by(1 << 20) {
+            w.write_all(&self.cased(chunk..(chunk + (1 << 20)).min(self.lower.len())))?;
+        }
         w.write_all(&(self.starts.len() as u64).to_le_bytes())?;
         for (i, s) in self.starts.iter().enumerate() {
             w.write_all(&s.to_le_bytes())?;
@@ -134,8 +162,15 @@ impl Index {
             parent.push(u32::from_le_bytes(rec[4..8].try_into().unwrap()));
             dir.push(rec[8] != 0);
         }
-        let lower = names.to_ascii_lowercase();
-        let mut ix = Index { names, lower, starts, parent, dir, pen: Vec::with_capacity(count) };
+        // the file keeps real names; split them into lowercase + capital bits in place
+        let mut upper = vec![0u64; names.len().div_ceil(64)];
+        for (at, b) in names.iter_mut().enumerate() {
+            if b.is_ascii_uppercase() {
+                upper[at / 64] |= 1 << (at % 64);
+                *b = b.to_ascii_lowercase();
+            }
+        }
+        let mut ix = Index { lower: names, upper, starts, parent, dir, pen: Vec::with_capacity(count) };
         for i in 0..count {
             let p = ix.parent[i];
             // parents are always stored before their children, so their penalty is already known
@@ -190,12 +225,23 @@ fn skip_dir(p: &Path) -> bool {
     cfg!(unix) && ["/proc", "/sys", "/dev", "/run", "/snap", "/tmp"].iter().any(|s| p == Path::new(s))
 }
 
-pub fn build(roots: &[PathBuf], progress: &AtomicUsize) -> Index {
+/// `like`: the previous index, to size the arrays up front instead of doubling past the final size.
+pub fn build(roots: &[PathBuf], progress: &AtomicUsize, like: Option<&Index>) -> Index {
     let mut ix = Index::default();
+    if let Some(o) = like {
+        let (n, b) = (o.len() + o.len() / 32, o.lower.len() + o.lower.len() / 32);
+        ix.lower.reserve_exact(b);
+        ix.upper.reserve_exact(b / 64 + 1);
+        ix.starts.reserve_exact(n);
+        ix.parent.reserve_exact(n);
+        ix.dir.reserve_exact(n);
+        ix.pen.reserve_exact(n);
+    }
     for root in roots {
-        let rid = ix.push(&root.to_string_lossy(), NONE, true);
-        let mut dirs: HashMap<PathBuf, u32> = HashMap::from([(root.clone(), rid)]);
-        let walk = jwalk::WalkDir::new(root)
+        // jwalk yields depth-first, so an entry's parent is the latest folder one level up: a stack, not a path map
+        let mut stack = vec![ix.push(&root.to_string_lossy(), NONE, true)];
+        // the walk is disk-bound: 4 threads are as fast as 12 and queue fewer listings in memory
+        let walk = jwalk::WalkDir::new(root).parallelism(jwalk::Parallelism::RayonNewPool(4))
             .skip_hidden(false)
             .follow_links(false)
             .process_read_dir(|_, _, _, children| {
@@ -205,15 +251,17 @@ pub fn build(roots: &[PathBuf], progress: &AtomicUsize) -> Index {
             if e.depth == 0 {
                 continue;
             }
-            let Some(&pid) = dirs.get(e.parent_path.as_ref()) else { continue };
+            stack.truncate(e.depth);
+            let Some(&pid) = stack.last() else { continue };
             let is_dir = e.file_type.is_dir();
             let id = ix.push(&e.file_name.to_string_lossy(), pid, is_dir);
             if is_dir {
-                dirs.insert(e.path(), id);
+                stack.push(id);
             }
             progress.fetch_add(1, Relaxed);
         }
     }
+    ix.shrink();
     ix
 }
 
@@ -279,7 +327,9 @@ impl Files {
         std::thread::spawn(move || {
             let started = Instant::now();
             me.progress.store(0, Relaxed);
-            let ix = build(&me.roots, &me.progress);
+            let old = me.ix.read().unwrap().clone();
+            let ix = build(&me.roots, &me.progress, Some(&old));
+            drop(old);
             let _ = ix.save(&me.cache);
             *me.ix.write().unwrap() = Arc::new(ix);
             let mut d = me.delta.lock().unwrap();
@@ -377,13 +427,36 @@ mod tests {
         assert!(ix.find(&lower_terms("nothing"), 10).is_empty());
         let p = ix.path(hits[1].0);
         assert!(p.ends_with("Users/Docs/Report Final.PDF") || p.ends_with("Users\\Docs\\Report Final.PDF"));
+        let long = ix.push(&"AbC".repeat(40), docs, false); // capitals across a 64-byte bit word
+        assert_eq!(ix.name(long), "AbC".repeat(40));
 
         let f = std::env::temp_dir().join("seek-test.idx");
         ix.save(&f).unwrap();
         let back = Index::load(&f).unwrap();
         assert_eq!(back.find(&lower_terms("report"), 10).len(), 3);
+        assert_eq!(back.name(long), "AbC".repeat(40), "real names survive save + load");
         let _ = std::fs::remove_file(f);
     }
+}
+
+/// cargo test --release bench_rebuild -- --ignored --nocapture
+#[cfg(all(test, windows))]
+#[test]
+#[ignore]
+fn bench_rebuild() {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    let mem = || unsafe {
+        let mut m = PROCESS_MEMORY_COUNTERS::default();
+        let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut m, std::mem::size_of_val(&m) as u32);
+        (m.PagefileUsage >> 20, m.PeakPagefileUsage >> 20)
+    };
+    let t = Instant::now();
+    let old = Index::load(&dirs::config_dir().unwrap().join("dev.seek.launcher/files.idx")).ok();
+    let base = mem();
+    let ix = build(&default_roots(), &AtomicUsize::new(0), old.as_ref());
+    println!("old index loaded: {base:?}");
+    println!("{} entries in {:?}; private now/peak MB: {:?}", ix.len(), t.elapsed(), mem());
 }
 
 #[cfg(test)]
@@ -400,4 +473,6 @@ fn bench_real_index() {
         let n = ix.find(&lower_terms(q), 40).len();
         println!("{q:>12}: {n} hits in {:?}", t.elapsed());
     }
+    let hits = ix.find(&lower_terms("chrome.exe"), 3);
+    hits.iter().for_each(|h| println!("{}", ix.path(h.0).display()));
 }

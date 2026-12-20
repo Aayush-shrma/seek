@@ -53,6 +53,10 @@ fn open_db(p: &Path) -> rusqlite::Result<Connection> {
         )?,
         _ => {}
     }
+    // v2 OCR reads each image several ways; mark old image rows stale so they're re-read (text stays searchable meanwhile)
+    if c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? < 2 {
+        c.execute_batch("UPDATE files SET mtime = -1 WHERE kind = 'img'; PRAGMA user_version = 2;")?;
+    }
     Ok(c)
 }
 
@@ -65,8 +69,41 @@ fn terms_of(q: &str) -> Vec<String> {
     q.split_whitespace().map(|t| t.to_ascii_lowercase()).collect()
 }
 
+/// How well `body` matches the query, or None if too few terms are in it. Every term must be there for one or
+/// two terms; longer queries may miss one (OCR often misreads a word). The whole phrase and closeness score highest.
+fn rank(body: &str, terms: &[String]) -> Option<i64> {
+    let lb = body.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    // words under 3 letters ("i", "to") are inside almost every text: they help the phrase, not the count
+    let long: Vec<&String> = terms.iter().filter(|t| t.len() >= 3).collect();
+    let pos: Vec<usize> = long.iter().filter_map(|t| lb.find(t.as_str())).collect();
+    let need = if long.len() <= 2 { long.len() } else { long.len() - 1 };
+    if pos.len() < need || pos.is_empty() {
+        return None;
+    }
+    let phrase = terms.len() > 1 && lb.contains(&terms.join(" "));
+    let span = pos.iter().max().unwrap() - pos.iter().min().unwrap();
+    Some(pos.len() as i64 * 100 + if phrase { 1000 } else { 0 } + (100 - span as i64 / 4).max(0))
+}
+
+/// Appends the words of `text` that aren't in `acc` yet (case-insensitive), so several OCR passes add up.
+fn merge_words(acc: &mut String, text: &str) {
+    let seen: HashSet<String> = acc.split_whitespace().map(str::to_lowercase).collect();
+    for w in text.split_whitespace() {
+        if !seen.contains(&w.to_lowercase()) {
+            if !acc.is_empty() {
+                acc.push(' ');
+            }
+            acc.push_str(w);
+        }
+    }
+}
+
 /// ~160 characters of `body` around the first match, with every term wrapped in «».
 pub fn snippet(body: &str, terms: &[String]) -> String {
+    // a lone letter would light up all over the text; mark it only if the query has nothing longer
+    let longest = terms.iter().map(|t| t.len()).max().unwrap_or(0);
+    let terms: Vec<String> = terms.iter().filter(|t| t.len() > 1 || longest <= 1).cloned().collect();
+    let terms = &terms[..];
     let lb = body.to_ascii_lowercase();
     let first = terms.iter().filter_map(|t| lb.find(t.as_str())).min().unwrap_or(0);
     let mut start = first.saturating_sub(50);
@@ -133,25 +170,30 @@ impl Content {
         let terms = terms_of(q);
         let g = self.search_conn.lock().unwrap();
         let Some(c) = g.as_ref() else { return vec![] };
-        let mut sql = String::from("SELECT docs.path, docs.body FROM docs JOIN files ON files.path = docs.path WHERE docs.kind = ?");
-        let mut args = vec![kind.to_string()];
         let long: Vec<&String> = terms.iter().filter(|t| t.chars().count() >= 3).collect();
-        if !long.is_empty() {
-            sql += " AND docs MATCH ?";
-            // quoted so punctuation and FTS operators in the query are literal text
-            args.push(long.iter().map(|t| format!("\"{}\"", t.replace('"', "\"\""))).collect::<Vec<_>>().join(" "));
-        }
-        // trigram can't index terms under 3 characters; filter those with LIKE on the narrowed rows
-        for t in terms.iter().filter(|t| t.chars().count() < 3) {
-            sql += " AND docs.body LIKE ? ESCAPE '\\'";
-            args.push(format!("%{}%", t.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
-        }
-        sql += if long.is_empty() { " ORDER BY files.mtime DESC" } else { " ORDER BY bm25(docs), files.mtime DESC" };
-        sql += &format!(" LIMIT {limit}");
-        let Ok(mut st) = c.prepare(&sql) else { return vec![] };
-        st.query_map(params_from_iter(args), |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map(|rows| rows.flatten().filter(|(p, _)| Path::new(p).exists()).map(|(path, body)| Hit { snippet: snippet(&body, &terms), path }).collect())
-            .unwrap_or_default()
+        let base = "SELECT docs.path, docs.body FROM docs JOIN files ON files.path = docs.path WHERE docs.kind = ?1";
+        let rows = |sql: &str, args: Vec<String>| -> Vec<(String, String)> {
+            let Ok(mut st) = c.prepare(sql) else { return vec![] };
+            st.query_map(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?))).map(|r| r.flatten().collect()).unwrap_or_default()
+        };
+        let found = if long.is_empty() {
+            // trigram can't index terms under 3 characters: LIKE, newest first
+            let mut sql = base.to_string();
+            let mut args = vec![kind.to_string()];
+            for t in &terms {
+                sql += &format!(" AND docs.body LIKE ?{} ESCAPE '\\'", args.len() + 1);
+                args.push(format!("%{}%", t.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
+            }
+            rows(&format!("{sql} ORDER BY files.mtime DESC LIMIT {limit}"), args)
+        } else {
+            // any term may match (OCR misreads words), then rank: whole phrase, most terms, terms close together
+            let any = long.iter().map(|t| format!("\"{}\"", t.replace('"', "\"\""))).collect::<Vec<_>>().join(" OR ");
+            let cands = rows(&format!("{base} AND docs MATCH ?2 ORDER BY files.mtime DESC LIMIT 2000"), vec![kind.to_string(), any]);
+            let mut ranked: Vec<(i64, usize, (String, String))> = cands.into_iter().enumerate().filter_map(|(i, r)| rank(&r.1, &terms).map(|s| (s, i, r))).collect();
+            ranked.sort_by_key(|(s, i, _)| (-s, *i)); // ties: newest first (candidates come newest first)
+            ranked.into_iter().take(limit).map(|(_, _, r)| r).collect()
+        };
+        found.into_iter().filter(|(p, _)| Path::new(p).exists()).map(|(path, body)| Hit { snippet: snippet(&body, &terms), path }).collect()
     }
 
     pub fn counts(&self) -> (i64, i64) {
@@ -364,11 +406,31 @@ fn is_icon(w: u32, h: u32) -> bool {
     h < 12 || w < 24 || (w == h && w <= 256)
 }
 
+/// One OCR pass over BGRA pixels: 0 as is, 1 grayscale, 2 only near-white pixels as ink (captions, meme text),
+/// 3 only dark pixels as ink. Windows OCR misses outlined or colored text that the black-on-white passes catch.
+fn ink(px: &mut [u8], pass: u8) {
+    for p in px.chunks_exact_mut(4) {
+        let lum = (p[0] as u32 * 29 + p[1] as u32 * 150 + p[2] as u32 * 77) >> 8;
+        let (mx, mn) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
+        let v = match pass {
+            1 => lum as u8,
+            2 => if mn > 190 && mx - mn < 40 { 0 } else { 255 },
+            3 => if lum < 90 { 0 } else { 255 },
+            _ => return,
+        };
+        p[0] = v;
+        p[1] = v;
+        p[2] = v;
+        p[3] = 255;
+    }
+}
+
 #[cfg(windows)]
 pub fn ocr_image(path: &str) -> String {
     use windows::core::HSTRING;
-    use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat};
+    use windows::Graphics::Imaging::*;
     use windows::Media::Ocr::OcrEngine;
+    use windows::Storage::Streams::DataWriter;
     use windows::Storage::{FileAccessMode, StorageFile};
     let run = || -> windows::core::Result<String> {
         let engine = OcrEngine::TryCreateFromUserProfileLanguages()?;
@@ -379,11 +441,28 @@ pub fn ocr_image(path: &str) -> String {
         if is_icon(w, h) {
             return Ok(String::new());
         }
-        if w > max || h > max {
-            return Ok(String::new()); // shortcut: very large images are skipped; scale them down to support
+        // scale very large images into the engine's limit instead of skipping them
+        let s = (max as f64 / w.max(h) as f64).min(1.0);
+        let (w, h) = (((w as f64 * s) as u32).max(1), ((h as f64 * s) as u32).max(1));
+        let t = BitmapTransform::new()?;
+        t.SetScaledWidth(w)?;
+        t.SetScaledHeight(h)?;
+        t.SetInterpolationMode(BitmapInterpolationMode::Fant)?;
+        let px = dec
+            .GetPixelDataTransformedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Premultiplied, &t, ExifOrientationMode::RespectExifOrientation, ColorManagementMode::DoNotColorManage)?
+            .join()?
+            .DetachPixelData()?
+            .to_vec();
+        let mut text = String::new();
+        for pass in 0..4 {
+            let mut b = px.clone();
+            ink(&mut b, pass);
+            let dw = DataWriter::new()?;
+            dw.WriteBytes(&b)?;
+            let bmp = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(&dw.DetachBuffer()?, BitmapPixelFormat::Bgra8, w as i32, h as i32, BitmapAlphaMode::Premultiplied)?;
+            merge_words(&mut text, &engine.RecognizeAsync(&bmp)?.join()?.Text()?.to_string_lossy());
         }
-        let bmp = dec.GetSoftwareBitmapConvertedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Premultiplied)?.join()?;
-        Ok(engine.RecognizeAsync(&bmp)?.join()?.Text()?.to_string_lossy())
+        Ok(text)
     };
     run().unwrap_or_default()
 }
@@ -406,6 +485,37 @@ mod tests {
     fn icon_shapes() {
         assert!(is_icon(32, 32) && is_icon(256, 256) && is_icon(10, 400));
         assert!(!is_icon(300, 30) && !is_icon(1920, 1080) && !is_icon(512, 512));
+    }
+
+    #[test]
+    fn ocr_passes_add_up() {
+        let mut t = String::new();
+        merge_words(&mut t, "NO 1 IS NO 2");
+        merge_words(&mut t, "no 1 is");
+        assert_eq!(t, "NO 1 IS NO 2", "a pass keeps its own repeated words");
+        let mut t = String::new();
+        merge_words(&mut t, "HI");
+        merge_words(&mut t, "hi NIGGA!");
+        merge_words(&mut t, "");
+        assert_eq!(t, "HI NIGGA!");
+        let mut px = vec![250, 252, 251, 255, 30, 200, 240, 255];
+        ink(&mut px, 2);
+        assert_eq!(px, [0, 0, 0, 255, 255, 255, 255, 255], "white text becomes ink, blue background paper");
+    }
+
+    #[test]
+    fn sentence_ranking() {
+        let t = terms_of("notes for the quarterly budget");
+        let phrase = rank("Meeting notes for the quarterly budget review", &t).unwrap();
+        let scattered = rank("budget: see notes. for the team, quarterly", &t).unwrap();
+        let one_misread = rank("Meeting notes for the quarterIy budget", &t).unwrap();
+        assert!(phrase > scattered && phrase > one_misread);
+        assert!(rank("notes for lunch", &t).is_none(), "too few terms");
+        assert!(rank("acme corp", &terms_of("acme zebra")).is_none(), "two terms: both required");
+        let t = terms_of("everytime i click alt space");
+        assert!(rank("i is in it, alt", &t).is_none(), "short words don't count toward the match");
+        assert!(rank("EVERYTIME I CLICK ALT + SPACE", &t).is_some());
+        assert_eq!(snippet("TF IS THIS", &terms_of("i this")), "TF IS «THIS»");
     }
 
     #[test]
@@ -461,4 +571,32 @@ mod real_files {
             println!("PDF: {:?}", super::pdf_text(&p));
         }
     }
+
+    /// SEEK_DIR=<folder of screenshots> cargo test --release ocr_memory -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn ocr_memory() {
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        unsafe {
+            let _ = windows::Win32::System::WinRT::RoInitialize(windows::Win32::System::WinRT::RO_INIT_MULTITHREADED);
+        }
+        let mb = || unsafe {
+            let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+            let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as *mut _, std::mem::size_of_val(&m) as u32);
+            m.PrivateUsage / (1 << 20)
+        };
+        let mut files: Vec<_> = std::fs::read_dir(std::env::var("SEEK_DIR").unwrap()).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "png")).collect();
+        files.sort();
+        files.reverse();
+        let t = std::time::Instant::now();
+        for (i, p) in files.iter().take(40).enumerate() {
+            let n = super::ocr_image(&p.to_string_lossy()).len();
+            if i % 5 == 0 {
+                println!("{i:3} {:4} MB private  ({n} chars)", mb());
+            }
+        }
+        println!("end {:4} MB private, {:?} for 40 images", mb(), t.elapsed());
+    }
+
 }
