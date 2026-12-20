@@ -113,7 +113,7 @@ function actionsFor(it) {
   const runnable = it.kind === 'app' || /\.(exe|lnk|bat|cmd|msi|ps1|appref-ms)$/i.test(p);
   // same order as Flow Launcher's context menu
   add('open', 'Open', p, 'Enter', 'open');
-  if (!storeApp) add('terminal', win ? 'Open with shell: cmd' : 'Open terminal here', 'Open a terminal in this folder', null, 'shell');
+  if (!storeApp) add('terminal', win ? 'Open PowerShell here' : 'Open terminal here', 'Open a terminal in this folder', null, 'shell');
   if (!storeApp) add('folder', 'Open containing folder', 'Open the location that contains this item', 'Ctrl+Enter', 'folder');
   if (!storeApp && it.kind !== 'app') add('quick', win ? 'Add to Quick Access' : 'Add to bookmarks', 'Pin it in the file manager sidebar', null, 'pin');
   if (!storeApp) add('copy_path', 'Copy path', 'Copy the full path to the clipboard', 'Ctrl+C', 'copy');
@@ -224,7 +224,7 @@ async function run() {
 
 async function act(item, action) {
   error = '';
-  try { await invoke('act', { item, action }); armed = null; }
+  try { await invoke('act', { item, action, q: input.value }); armed = null; }
   catch (e) { error = String(e); renderFoot(); }
 }
 
