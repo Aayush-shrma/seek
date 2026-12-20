@@ -3,6 +3,16 @@
 One search bar for everything: apps, every file and folder on your drives, the text inside images (OCR) and PDFs, plus math, web search, shell commands and system commands.
 Press **Alt+Space**. Runs on Windows and Linux (Tauri: Rust backend + HTML UI).
 
+## Install (Windows 10/11)
+
+From PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/Aayush-shrma/seek/main/get.ps1 | iex
+```
+
+Or download **Seek-setup.exe** from the [latest release](https://github.com/Aayush-shrma/seek/releases/latest) and run it. Either way it installs for your user only (no admin), starts at login, and opens with Alt+Space. Uninstall from Settings → Apps.
+
 ## What you can type
 
 | Type | Does |

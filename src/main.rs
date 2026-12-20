@@ -291,6 +291,10 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&cfg_dir)?;
     std::fs::create_dir_all(&data_dir)?;
     let cfg_path = cfg_dir.join("config.json");
+    // a launcher should come back after a reboot; only decided once, the tray toggle wins after that
+    if !cfg_path.exists() && !cfg!(debug_assertions) {
+        let _ = app.autolaunch().enable();
+    }
     let cfg: Config = std::fs::read_to_string(&cfg_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let _ = std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)?); // writes defaults / fills new keys
     let history_path = data_dir.join("history.json");
