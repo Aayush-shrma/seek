@@ -127,14 +127,56 @@ pub fn score(name: &str, q: &str) -> Option<i32> {
     let mut chars = name.chars().enumerate();
     let mut gaps = 0;
     let mut last = None;
-    for qc in q.chars() {
-        let (i, _) = chars.find(|(_, c)| *c == qc)?;
-        if let Some(l) = last {
-            gaps += i - l - 1;
+    let in_order = q.chars().all(|qc| match chars.find(|(_, c)| *c == qc) {
+        Some((i, _)) => {
+            if let Some(l) = last {
+                gaps += i - l - 1;
+            }
+            last = Some(i);
+            true
         }
-        last = Some(i);
+        None => false,
+    });
+    let fuzzy = (in_order && q.len() >= 3).then(|| 70 - gaps as i32 * 3).filter(|s| *s > 20);
+    fuzzy.or_else(|| typo(name, &words, q))
+}
+
+/// A misspelled query ("turminal", "chorme", "spotfy"): within 1 edit of a word or the whole name (2 for long queries).
+/// Also matches a word's start, so a half-typed misspelling ("turmin") still finds it.
+fn typo(name: &str, words: &[&str], q: &str) -> Option<i32> {
+    let q: Vec<char> = q.chars().collect();
+    let max = match q.len() {
+        0..=3 => return None,
+        4..=7 => 1,
+        _ => 2,
+    };
+    let mut best: Option<i32> = None;
+    for cand in words.iter().copied().chain(std::iter::once(name)) {
+        let c: Vec<char> = cand.chars().collect();
+        // whole word, or its first |q| chars (±1 so an extra/missing letter still lines up)
+        let full = edits(&q, &c);
+        let prefix = (q.len().saturating_sub(1)..=q.len() + 1).filter(|&n| n < c.len()).map(|n| edits(&q, &c[..n])).min().unwrap_or(usize::MAX);
+        let s = if full <= max { 90 - 8 * full as i32 } else if prefix <= max { 80 - 8 * prefix as i32 } else { continue };
+        best = best.max(Some(s - name.len() as i32 / 8));
     }
-    (q.len() >= 3).then(|| 70 - gaps as i32 * 3).filter(|s| *s > 20)
+    best
+}
+
+/// Optimal string alignment distance: insertions, deletions, substitutions and swapped neighbours each cost 1.
+fn edits(a: &[char], b: &[char]) -> usize {
+    let w = b.len() + 1;
+    let mut d: Vec<usize> = (0..(a.len() + 1) * w).map(|k| if k < w { k } else if k % w == 0 { k / w } else { 0 }).collect();
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = (a[i - 1] != b[j - 1]) as usize;
+            let mut v = (d[(i - 1) * w + j] + 1).min(d[i * w + j - 1] + 1).min(d[(i - 1) * w + j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                v = v.min(d[(i - 2) * w + j - 2] + 1);
+            }
+            d[i * w + j] = v;
+        }
+    }
+    d[a.len() * w + b.len()]
 }
 
 #[cfg(test)]
@@ -147,6 +189,17 @@ mod tests {
         assert!(score("firefox", "fire") > score("firefox", "fx"));
         assert_eq!(score("notepad", "zzz"), None);
         assert!(score("google chrome", "chrome").unwrap() > 100);
+    }
+    #[test]
+    fn typos() {
+        assert!(score("terminal", "turminal").unwrap() > 70, "one wrong letter");
+        assert!(score("google chrome", "chorme").is_some(), "swapped letters");
+        assert!(score("terminal", "turmin").is_some(), "half-typed misspelling");
+        assert!(score("visual studio code", "visaul studoi").is_some(), "long query, 2 edits");
+        assert!(score("terminal", "turminal") < score("terminal", "term"), "real prefix beats a typo");
+        assert_eq!(score("notepad", "zzzz"), None);
+        assert_eq!(score("paint", "pain"), Some(160 - 5 / 4), "exact paths untouched");
+        assert_eq!(score("word", "wxd"), None, "short queries stay strict");
     }
 }
 #[cfg(test)]

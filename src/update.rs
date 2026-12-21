@@ -49,8 +49,9 @@ pub fn latest() -> Result<Release, String> {
     })
 }
 
-/// Download the installer, then hand over to a helper that waits for Seek to quit, installs silently and starts the new Seek.
-/// The caller exits right after this returns Ok.
+/// Download the installer and run it silently. The installer itself closes this Seek and, with `/R`, starts the new one,
+/// so the caller must NOT exit: if the install fails, Seek keeps running instead of vanishing (the old PowerShell helper
+/// could be killed along with Seek, leaving no Seek at all).
 #[cfg(windows)]
 pub fn install(r: &Release) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
@@ -59,20 +60,9 @@ pub fn install(r: &Release) -> Result<(), String> {
     let mut res = ureq::get(url).header("User-Agent", "seek-updater").call().map_err(|e| format!("Download failed: {e}"))?;
     let bytes = res.body_mut().with_config().limit(200 << 20).read_to_vec().map_err(|e| format!("Download failed: {e}"))?;
     std::fs::write(&setup, bytes).map_err(|e| e.to_string())?;
-    let exe = dirs::data_local_dir().ok_or("no LOCALAPPDATA")?.join("Seek").join("seek.exe");
-    let q = |p: &std::path::Path| p.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "Start-Sleep -Milliseconds 1500; Start-Process -Wait -FilePath '{}' -ArgumentList '/S'; Remove-Item '{}'; Start-Process -FilePath '{}' -ArgumentList '--hidden'",
-        q(&setup),
-        q(&setup),
-        q(&exe)
-    );
-    std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
-        .creation_flags(0x0800_0000 | 0x0000_0008) // CREATE_NO_WINDOW | DETACHED_PROCESS: outlives Seek
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    let run = |flags| std::process::Command::new(&setup).args(["/S", "/R", "/ARGS", "--hidden"]).creation_flags(flags).spawn();
+    // DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB: outlive Seek even if it runs in a kill-on-close job; retry without breakaway where a job forbids it
+    run(0x0000_0008 | 0x0100_0000).or_else(|_| run(0x0000_0008)).map(|_| ()).map_err(|e| e.to_string())
 }
 
 #[cfg(not(windows))]

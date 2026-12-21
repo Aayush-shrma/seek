@@ -3,6 +3,7 @@ const { listen } = window.__TAURI__.event;
 
 const input = document.getElementById('q');
 const list = document.getElementById('list');
+const glider = document.getElementById('glider');
 const statusEl = document.getElementById('status');
 const hintsEl = document.getElementById('hints');
 const ghost = document.getElementById('ghost');
@@ -17,7 +18,6 @@ let seq = 0;
 let info = { os: 'windows' };
 let error = '';
 let lastMouse = [0, 0];
-let menuChanged = false;
 
 // ---------- icons ----------
 const P = {
@@ -130,51 +130,109 @@ const rows = () => (menu ? menu.acts : items);
 const cur = () => (menu ? menu.sel : sel);
 function setCur(i) { if (menu) menu.sel = i; else sel = i; }
 
-let shownRows = 0; // rows on screen before this render, to animate only a list that just appeared
+let domRows = [];     // row elements on screen, in order
+let rowByKey = new Map();
+
+function makeRow() {
+  const el = document.createElement('div');
+  el.className = 'row';
+  el.setAttribute('role', 'option');
+  el.innerHTML = '<div class="ic"></div><div class="tx"><div class="t"></div><div class="s" hidden></div></div><kbd hidden></kbd>';
+  el.addEventListener('mousemove', (e) => {
+    // Chromium fires mousemove when rows change under a still pointer; only real movement selects
+    if (e.screenX === lastMouse[0] && e.screenY === lastMouse[1]) return;
+    lastMouse = [e.screenX, e.screenY];
+    if (cur() !== el._i) { setCur(el._i); paintSel(); }
+  });
+  el.addEventListener('click', (e) => (menu ? doAct(el._i) : activate(el._i, e)));
+  el.addEventListener('contextmenu', (e) => { e.preventDefault(); if (!menu) { sel = el._i; openMenu(); } });
+  return el;
+}
+
+// update a row in place, only touching the parts that changed so icons don't reload while typing
+function fillRow(el, r, i) {
+  const icEl = el.firstElementChild, txEl = icEl.nextElementSibling;
+  const tEl = txEl.firstElementChild, sEl = tEl.nextElementSibling, kEl = txEl.nextElementSibling;
+  const p = el._p || (el._p = {});
+  let ic, title, sub, warn = false;
+  if (menu) {
+    ic = svg(r.icon); title = esc(r.title); sub = esc(r.sub);
+  } else {
+    ic = iconFor(r);
+    title = ['file', 'dir', 'app', 'img', 'pdf'].includes(r.kind) ? highlight(r.title) : esc(r.title);
+    sub = r.kind === 'img' || r.kind === 'pdf' ? snippet(r.sub) : esc(r.sub);
+  }
+  if (armed === r) { sub = 'Press Enter again to confirm'; warn = true; }
+  if (p.ic !== ic) { p.ic = ic; icEl.innerHTML = ic; }
+  if (p.t !== title) { p.t = title; tEl.innerHTML = title; }
+  const sKey = sub + (warn ? '\1' : '');
+  if (p.s !== sKey) { p.s = sKey; sEl.innerHTML = sub; sEl.className = warn ? 's warn' : 's'; sEl.hidden = !sub; }
+  const badge = i < 9 && r.kind !== 'info' ? `Alt+${i + 1}` : '';
+  if (p.b !== badge) { p.b = badge; kEl.textContent = badge; kEl.hidden = !badge; }
+}
+
 function render() {
   const rs = rows();
-  const animate = shownRows === 0 || menuChanged;
-  menuChanged = false;
-  list.innerHTML = '';
+  const old = rowByKey;
+  const next = new Map();
+  const els = [];
+  const seen = new Map();
+  let fresh = 0;
   rs.forEach((r, i) => {
-    const el = document.createElement('div');
-    el.className = 'row' + (i === cur() ? ' sel' : '') + (animate && i < 10 ? ' fresh' : '');
-    if (animate) el.style.animationDelay = `${Math.min(i, 9) * 14}ms`;
-    el.setAttribute('role', 'option');
-    el.setAttribute('aria-selected', i === cur());
-    let title, sub, ic, warn = false;
-    if (menu) {
-      ic = svg(r.icon); title = esc(r.title); sub = esc(r.sub);
-    } else {
-      ic = iconFor(r);
-      title = ['file', 'dir', 'app', 'img', 'pdf'].includes(r.kind) ? highlight(r.title) : esc(r.title);
-      sub = r.kind === 'img' || r.kind === 'pdf' ? snippet(r.sub) : esc(r.sub);
+    let k = menu ? `m:${r.id}` : `${r.kind}\0${r.path || r.title}`;
+    const n = seen.get(k) || 0; seen.set(k, n + 1);
+    if (n) k += `\0${n}`;
+    let el = old.get(k);
+    const isNew = !el;
+    if (el) old.delete(k); else el = makeRow();
+    el._i = i;
+    fillRow(el, r, i);
+    if (isNew) {
+      // first time this row is shown: fade/slide it in, staggered a little
+      el.classList.add('fresh');
+      el.style.animationDelay = `${Math.min(fresh++, 9) * 12}ms`;
+      el.addEventListener('animationend', () => { el.classList.remove('fresh'); el.style.animationDelay = ''; }, { once: true });
     }
-    if (armed === r) { sub = 'Press Enter again to confirm'; warn = true; }
-    const badge = i < 9 && !(r.kind === 'info') ? `<kbd>Alt+${i + 1}</kbd>` : '';
-    const subEl = sub ? `<div class="s${warn ? ' warn' : ''}">${sub}</div>` : '';
-    el.innerHTML = `<div class="ic">${ic}</div><div class="tx"><div class="t">${title}</div>${subEl}</div>${badge}`;
-    el.addEventListener('mousemove', (e) => {
-      // Chromium fires mousemove when rows change under a still pointer; only real movement selects
-      if (e.screenX === lastMouse[0] && e.screenY === lastMouse[1]) return;
-      lastMouse = [e.screenX, e.screenY];
-      if (cur() !== i) { setCur(i); paintSel(); }
-    });
-    el.addEventListener('click', (e) => (menu ? doAct(i) : activate(i, e)));
-    el.addEventListener('contextmenu', (e) => { e.preventDefault(); if (!menu) { sel = i; openMenu(); } });
-    list.appendChild(el);
+    next.set(k, el);
+    els.push(el);
   });
+  // keyed reorder without detaching rows that stayed put
+  let ref = glider.nextSibling;
+  for (const el of els) {
+    if (el === ref) ref = ref.nextSibling;
+    else list.insertBefore(el, ref);
+  }
+  while (ref) { const n = ref.nextSibling; ref.remove(); ref = n; }
+  rowByKey = next;
+  domRows = els;
   list.hidden = rs.length === 0;
-  shownRows = rs.length;
+  if (!rs.length) list.scrollTop = 0;
   box.classList.toggle('has-rows', rs.length > 0);
   renderGhost();
   renderFoot();
+  paintSel(!(rs.length && fresh === rs.length));
   fit();
 }
 
-function paintSel() {
-  [...list.children].forEach((el, i) => { el.classList.toggle('sel', i === cur()); el.setAttribute('aria-selected', i === cur()); });
-  list.children[cur()]?.scrollIntoView({ block: 'nearest' });
+function placeGlider(live) {
+  const el = domRows[cur()];
+  if (!el) { glider.style.opacity = '0'; return; }
+  const lr = list.getBoundingClientRect(), er = el.getBoundingClientRect();
+  if (!live) glider.classList.add('snap');
+  glider.style.width = `${er.width}px`;
+  glider.style.transform = `translate(${er.left - lr.left + list.scrollLeft}px, ${er.top - lr.top + list.scrollTop}px)`;
+  glider.style.opacity = '1';
+  if (!live) { void glider.offsetWidth; glider.classList.remove('snap'); }
+}
+
+function paintSel(live = true) {
+  domRows.forEach((el, i) => {
+    const on = i === cur();
+    el.classList.toggle('sel', on);
+    el.setAttribute('aria-selected', on);
+  });
+  placeGlider(live);
+  domRows[cur()]?.scrollIntoView({ block: 'nearest' });
 }
 
 // footer only appears when there is something to say
@@ -244,7 +302,6 @@ function openMenu() {
   const it = items[sel];
   if (!it || it.kind === 'info' || it.kind === 'hint') return;
   menu = { item: it, acts: actionsFor(it), sel: 0 };
-  menuChanged = true;
   armed = null;
   render();
 }
