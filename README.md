@@ -26,7 +26,7 @@ It removes Seek, then asks whether to delete your data too (search index, learne
 | Type | Does |
 |---|---|
 | `chrome`, `vsc`, `report` | Apps (fuzzy, so `vsc` finds Visual Studio Code) and files/folders by name. Several words = all must match. |
-| `/img invoice total` | Images whose **text inside** contains those words (OCR). Type a whole sentence: the exact phrase ranks first, and one misread word is forgiven. |
+| `/img invoice total` | COntent like letters words inside images now searchable instantly |
 | `/pdf quarterly revenue` | PDFs whose **text inside** contains those words, ranked the same way |
 | `2*(3+4)`, `sqrt(2)^2` | Calculator; Enter copies the result |
 | `> ipconfig` | Runs a PowerShell command (PowerShell 7 if installed) |
