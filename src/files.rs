@@ -29,7 +29,7 @@ pub struct Index {
     parent: Vec<u32>,
     dir: Vec<bool>,
     /// Path penalty per entry (depth + noise folders), so scoring a hit never walks its parents.
-    pen: Vec<i32>,
+    pen: Vec<i16>,
 }
 
 /// Penalty a child pays for living under `parent_lname` (which itself pays `parent_pen`).
@@ -58,8 +58,8 @@ impl Index {
         }
         self.parent.push(parent);
         self.dir.push(dir);
-        let pen = if parent == NONE { 0 } else { child_pen(self.pen[parent as usize], self.lname(parent)) };
-        self.pen.push(pen);
+        let pen = if parent == NONE { 0 } else { child_pen(self.pen[parent as usize] as i32, self.lname(parent)) };
+        self.pen.push(pen.min(i16::MAX as i32) as i16);
         id
     }
     fn push_byte(&mut self, b: u8) {
@@ -115,7 +115,7 @@ impl Index {
             at = self.end(i) + 1; // each entry is checked once
             let ln = self.lname(i as u32);
             if terms.iter().all(|t| memmem::find(ln, t).is_some()) {
-                hits.push((i as u32, score(ln, terms, self.pen[i], self.dir[i])));
+                hits.push((i as u32, score(ln, terms, self.pen[i] as i32, self.dir[i])));
             }
             if at >= self.lower.len() {
                 break;
@@ -123,6 +123,21 @@ impl Index {
         }
         top(&mut hits, limit);
         hits
+    }
+
+    /// Read one value per memory page so a trimmed index is back in RAM before the first keystroke.
+    pub fn warm(&self) {
+        fn touch<T: Copy>(v: &[T]) {
+            for i in (0..v.len()).step_by((4096 / std::mem::size_of::<T>().max(1)).max(1)) {
+                unsafe { std::ptr::read_volatile(&v[i]) };
+            }
+        }
+        touch(&self.lower);
+        touch(&self.upper);
+        touch(&self.starts);
+        touch(&self.parent);
+        touch(&self.dir);
+        touch(&self.pen);
     }
 
     fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -174,8 +189,8 @@ impl Index {
         for i in 0..count {
             let p = ix.parent[i];
             // parents are always stored before their children, so their penalty is already known
-            let pen = if p == NONE || p as usize >= i { 0 } else { child_pen(ix.pen[p as usize], ix.lname(p)) };
-            ix.pen.push(pen);
+            let pen = if p == NONE || p as usize >= i { 0 } else { child_pen(ix.pen[p as usize] as i32, ix.lname(p)) };
+            ix.pen.push(pen.min(i16::MAX as i32) as i16);
         }
         Ok(ix)
     }

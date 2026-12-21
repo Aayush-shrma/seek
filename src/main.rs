@@ -430,9 +430,7 @@ async fn update_install(app: AppHandle) -> Result<(), String> {
         Some(r) => r,
         None => return Err("No update to install; check first".into()),
     };
-    update::install(&r)?;
-    app.exit(0);
-    Ok(())
+    update::install(&r) // the installer closes Seek itself
 }
 
 /// Check at launch and every hour; install on its own only while the bar is closed, if allowed.
@@ -443,8 +441,8 @@ fn update_loop(app: AppHandle) {
         if cfg.auto_check_updates {
             if let Ok(Some(r)) = check_update(&app) {
                 let busy = app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false)) || app.get_webview_window("settings").is_some();
-                if cfg.auto_install_updates && !busy && update::install(&r).is_ok() {
-                    app.exit(0);
+                if cfg.auto_install_updates && !busy {
+                    let _ = update::install(&r); // the installer closes and restarts Seek
                 }
             }
         }
@@ -582,6 +580,27 @@ fn maintenance(core: State<'_, Arc<Core>>, what: String) -> Result<(), String> {
 fn hide_bar(w: &WebviewWindow) {
     let _ = w.hide();
     webview_memory(w, true);
+    // after a while in the tray, hand Seek's RAM (mostly the file index) back to Windows; `toggle` warms it again
+    let shown = SHOWN.load(Relaxed);
+    let w = w.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        if SHOWN.load(Relaxed) == shown && !w.is_visible().unwrap_or(true) {
+            trim_memory();
+        }
+    });
+}
+
+/// Times the bar was opened; a trim is skipped if the bar was opened since it was scheduled.
+static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn trim_memory() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
 }
 
 /// While hidden, WebView2 may drop caches and trim its processes (~175 MB → a fraction); normal again when shown.
@@ -605,6 +624,11 @@ fn toggle(app: &AppHandle) {
         return;
     }
     webview_memory(&w, false);
+    SHOWN.fetch_add(1, Relaxed);
+    if let Some(core) = app.try_state::<Arc<Core>>() {
+        let ix = core.files.ix.read().unwrap().clone();
+        std::thread::spawn(move || ix.warm()); // page a trimmed index back in while the user starts typing
+    }
     // open on the monitor the mouse is on, a fifth of the way down
     let mon = app.cursor_position().ok().and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten()).or_else(|| w.primary_monitor().ok().flatten());
     if let (Some(m), Ok(size)) = (mon, w.outer_size()) {
@@ -693,7 +717,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             "update" => {
                 let pending = app.state::<Arc<Core>>().update.lock().unwrap().clone();
                 match pending {
-                    Some(r) if update::install(&r).is_ok() => app.exit(0),
+                    Some(r) if update::install(&r).is_ok() => {}
                     _ => open_settings_at(app, "about"),
                 }
             }
@@ -724,6 +748,17 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(w) = app.get_webview_window("main") {
             webview_memory(&w, true);
         }
+        // started at login: trim once the startup rescan is done, unless the bar was opened meanwhile
+        let core = core.clone();
+        std::thread::spawn(move || {
+            while core.files.building.load(Relaxed) {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            if SHOWN.load(Relaxed) == 0 {
+                trim_memory();
+            }
+        });
     }
     if !std::env::args().any(|a| a == "--hidden") {
         toggle(app.handle());
@@ -775,6 +810,11 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![search, act, resize, hide, info, settings_get, settings_save, pick_folder, hotkey_pause, set_autostart, maintenance, frame_style, look_get, update_check, update_install])
         .on_window_event(|w, e| {
+            // Alt+F4 on the bar would destroy the last window and quit Seek; just hide it
+            if let (WindowEvent::CloseRequested { api, .. }, "main") = (e, w.label()) {
+                api.prevent_close();
+                let _ = w.hide();
+            }
             if let (WindowEvent::Focused(false), Some(w)) = (e, w.app_handle().get_webview_window("main").filter(|_| w.label() == "main")) {
                 hide_bar(&w);
             }
