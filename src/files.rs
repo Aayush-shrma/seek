@@ -282,6 +282,8 @@ pub fn default_roots() -> Vec<PathBuf> {
     }
 }
 
+const MAX_DELTA: usize = 20_000;
+
 /// Changes seen by the file watcher since the last full scan.
 #[derive(Default)]
 struct Delta {
@@ -366,6 +368,12 @@ impl Files {
                     }
                     EventKind::Modify(ModifyKind::Name(_)) => ev.paths.iter().for_each(|p| if p.exists() { add(&mut d, p) } else { rm(&mut d, p) }),
                     _ => {}
+                }
+                // every search scans the changes, so fold them into a fresh index before the list gets long
+                let full = d.added.len() + d.removed.len() > MAX_DELTA;
+                drop(d);
+                if full {
+                    me.rebuild();
                 }
             });
             if let Ok(mut w) = w {

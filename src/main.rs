@@ -204,6 +204,8 @@ impl Core {
 
         let mut out = vec![];
         let lq = q.to_lowercase();
+        // before taking `history`: a slow file search must not hold the lock the next keystroke needs
+        let file_hits = if with_files { self.files.search(q, max) } else { vec![] };
         let hist = self.history.lock().unwrap();
         if let Some(v) = calc::eval(q) {
             out.push(item("calc", calc::fmt(v), "Enter to copy the result", calc::fmt(v), 10_000));
@@ -230,7 +232,7 @@ impl Core {
         if "seek settings preferences options".split(' ').any(|w| w.starts_with(&lq) || lq.starts_with(w)) && lq.len() >= 3 {
             out.push(item("sys", "Seek Settings", "Folders for /img and /pdf, hotkey, start at login…", "settings", 260));
         }
-        for h in if with_files { self.files.search(q, max) } else { vec![] } {
+        for h in file_hits {
             let p = h.path.to_string_lossy().to_string();
             let sub = h.path.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
             let name = h.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.clone());
@@ -796,3 +798,4 @@ mod tests {
         assert_eq!(h.boost("chrome", "pwsh"), 0, "unrelated query");
     }
 }
+
