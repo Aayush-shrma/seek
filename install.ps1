@@ -1,36 +1,61 @@
-# Installs Seek for the current user, starts it at login, and hands Alt+Space over from Flow Launcher.
-# Rerun after `cargo build --release` to update the installed copy.
+# Installs or updates Seek from the latest GitHub release. Run in PowerShell:
+#   irm https://raw.githubusercontent.com/Aayush-shrma/seek/main/install.ps1 | iex
 $ErrorActionPreference = 'Stop'
+$url = 'https://github.com/Aayush-shrma/seek/releases/latest/download/Seek-setup.exe'
 
-# wherever cargo puts builds (target\ by default, or a target-dir from .cargo/config.toml)
-$meta  = cargo metadata --format-version 1 --no-deps --manifest-path (Join-Path $PSScriptRoot 'Cargo.toml') | ConvertFrom-Json
-$build = Join-Path $meta.target_directory 'release'
-$dest  = Join-Path $env:LOCALAPPDATA 'Programs\Seek'
-$run   = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+# glyphs built from code points: Windows PowerShell 5.1 misreads non-ASCII in scripts saved without a BOM
+$spin = 0x280B, 0x2819, 0x2839, 0x2838, 0x283C, 0x2834, 0x2826, 0x2827, 0x2807, 0x280F | ForEach-Object { [string][char]$_ }
+$ok, $full, $empty = [char]0x2713, [char]0x2588, [char]0x2591
 
-if (-not (Test-Path "$build\seek.exe")) { throw "No release build at $build. Run: cargo build --release" }
-
-# 1. Stop running copies so files can be replaced and the hotkey is free.
-Get-Process seek, Flow.Launcher -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Milliseconds 800
-
-# 2. Flow Launcher: don't start at login (both the Run entry and Flow's own setting, which would re-add it).
-Remove-ItemProperty -Path $run -Name 'Flow.Launcher' -ErrorAction SilentlyContinue
-$flowSettings = Join-Path $env:APPDATA 'FlowLauncher\Settings\Settings.json'
-if (Test-Path $flowSettings) {
-    $text = Get-Content $flowSettings -Raw
-    $new = $text -replace '"StartFlowLauncherOnSystemStartup":\s*true', '"StartFlowLauncherOnSystemStartup": false'
-    if ($new -ne $text) { [IO.File]::WriteAllText($flowSettings, $new) }
+function Step([string]$text, [scriptblock]$done) {
+  # spins next to $text until $done returns true
+  $i = 0
+  while (-not (& $done)) {
+    Write-Host -NoNewline ("`r  {0} {1}" -f $spin[$i++ % $spin.Count], $text) -ForegroundColor Cyan
+    Start-Sleep -Milliseconds 80
+  }
+  Write-Host ("`r  $ok $text   ") -ForegroundColor Green
 }
 
-# 3. Copy Seek to a stable location.
-New-Item -ItemType Directory -Force $dest | Out-Null
-Copy-Item "$build\seek.exe", "$build\WebView2Loader.dll" $dest -Force
+Write-Host ''
+Write-Host '  Seek' -ForegroundColor White -NoNewline
+Write-Host '  one search bar for apps, files, and text in images and PDFs' -ForegroundColor DarkGray
+Write-Host ''
 
-# 4. Start Seek at login, hidden until Alt+Space.
-Set-ItemProperty -Path $run -Name 'Seek' -Value "`"$dest\seek.exe`" --hidden"
+# download with a live progress bar
+$setup = Join-Path $env:TEMP 'Seek-setup.exe'
+$res = [Net.WebRequest]::Create($url).GetResponse()
+$total = [double]$res.ContentLength
+$in = $res.GetResponseStream()
+$out = [IO.File]::Create($setup)
+$buf = New-Object byte[] 65536
+$got = 0
+while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) {
+  $out.Write($buf, 0, $n)
+  $got += $n
+  $f = if ($total -gt 0) { $got / $total } else { 0 }
+  $w = [int](28 * $f)
+  Write-Host -NoNewline ("`r  {0} Downloading  {1}{2} {3,3}%  {4:N1} MB" -f $spin[[int]($got / 65536) % $spin.Count], ([string]$full * $w), ([string]$empty * (28 - $w)), [int](100 * $f), ($got / 1MB)) -ForegroundColor Cyan
+}
+$out.Close(); $in.Close(); $res.Close()
+Write-Host ("`r  $ok Downloaded {0:N1} MB" -f ($got / 1MB)).PadRight(64) -ForegroundColor Green
 
-# 5. Start it now.
-Start-Process "$dest\seek.exe"
-"Seek installed to $dest and set to start at login. Flow Launcher autostart is off."
-"To undo: Remove-ItemProperty '$run' -Name Seek; and turn 'Start on system startup' back on in Flow's settings."
+# close a running copy so its files can be replaced
+Get-Process seek -ErrorAction SilentlyContinue | Stop-Process -Force
+
+$p = Start-Process $setup -ArgumentList '/S' -PassThru   # per-user install, no admin prompt
+Step 'Installing' { $p.HasExited }
+Remove-Item $setup -ErrorAction SilentlyContinue
+
+$exe = Join-Path $env:LOCALAPPDATA 'Seek\seek.exe'
+if (-not (Test-Path $exe)) { throw "Install finished but $exe is missing (installer exit code $($p.ExitCode))" }
+Start-Process $exe
+$t0 = Get-Date
+Step 'Starting Seek' { ((Get-Date) - $t0).TotalSeconds -gt 1.2 }
+
+Write-Host ''
+Write-Host '  Done! Press ' -NoNewline
+Write-Host 'Alt+Space' -ForegroundColor Yellow -NoNewline
+Write-Host ' to search. It starts with Windows; to remove it later run:'
+Write-Host '  irm https://raw.githubusercontent.com/Aayush-shrma/seek/main/uninstall.ps1 | iex' -ForegroundColor DarkGray
+Write-Host ''
