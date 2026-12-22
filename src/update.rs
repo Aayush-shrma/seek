@@ -1,28 +1,13 @@
 //! Updates from the project's GitHub Releases: the newest release's `Seek-setup.exe`, installed silently.
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-const LATEST: &str = "https://api.github.com/repos/Aayush-shrma/seek/releases/latest";
+const RELEASES: &str = "https://github.com/Aayush-shrma/seek/releases";
+const API: &str = "https://api.github.com/repos/Aayush-shrma/seek/releases";
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Release {
     pub version: String,
     pub notes: String,
-    pub setup_url: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct GhRelease {
-    tag_name: String,
-    #[serde(default)]
-    body: String,
-    #[serde(default)]
-    assets: Vec<GhAsset>,
-}
-
-#[derive(Deserialize)]
-struct GhAsset {
-    name: String,
-    browser_download_url: String,
 }
 
 /// "v0.10.2" → (0, 10, 2); anything unparsable counts as 0.
@@ -35,18 +20,31 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     ver(latest) > ver(current)
 }
 
-/// The latest release, whether or not it is newer than `current`.
-pub fn latest() -> Result<Release, String> {
-    let mut res = ureq::get(LATEST).header("User-Agent", "seek-updater").header("Accept", "application/vnd.github+json").call().map_err(|e| match e {
-        ureq::Error::StatusCode(404) => "No public release found (is the GitHub repository public yet?)".to_string(),
-        e => format!("Couldn't reach GitHub: {e}"),
-    })?;
-    let r: GhRelease = serde_json::from_str(&res.body_mut().read_to_string().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    Ok(Release {
-        version: r.tag_name.trim_start_matches('v').to_string(),
-        notes: r.body,
-        setup_url: r.assets.into_iter().find(|a| a.name.eq_ignore_ascii_case("Seek-setup.exe")).map(|a| a.browser_download_url),
-    })
+/// ".../releases/tag/v0.3.2" → "0.3.2". None when there is no release (GitHub then redirects to the plain list).
+fn version_in(location: &str) -> Option<&str> {
+    location.rsplit_once("/releases/tag/v").map(|(_, v)| v).filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c)))
+}
+
+/// The latest version, read from where the releases page redirects. The API allows only 60 requests an hour per IP
+/// address, which people behind one VPN or office share, so checking there fails with a 403.
+pub fn latest() -> Result<String, String> {
+    let res = ureq::get(format!("{RELEASES}/latest")).config().max_redirects(0).max_redirects_will_error(false).build()
+        .header("User-Agent", "seek-updater").call().map_err(|e| match e {
+            ureq::Error::StatusCode(404) => "No public release found (is the GitHub repository public yet?)".to_string(),
+            ureq::Error::StatusCode(403 | 429) => "GitHub is busy right now; try again later".to_string(),
+            e => format!("Couldn't reach GitHub: {e}"),
+        })?;
+    res.headers().get("location").and_then(|l| l.to_str().ok()).and_then(version_in).map(str::to_string).ok_or_else(|| "No release found on GitHub".to_string())
+}
+
+/// "What's new" for a version. Only the API has it, so it is empty when GitHub's rate limit is hit.
+pub fn notes(version: &str) -> String {
+    let get = || -> Option<String> {
+        let mut res = ureq::get(format!("{API}/tags/v{version}")).header("User-Agent", "seek-updater").call().ok()?;
+        let r: serde_json::Value = serde_json::from_str(&res.body_mut().read_to_string().ok()?).ok()?;
+        Some(r["body"].as_str()?.to_string())
+    };
+    get().unwrap_or_default()
 }
 
 /// Download the installer and run it silently. The installer itself closes this Seek and, with `/R`, starts the new one,
@@ -55,7 +53,7 @@ pub fn latest() -> Result<Release, String> {
 #[cfg(windows)]
 pub fn install(r: &Release) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    let url = r.setup_url.as_deref().ok_or("This release has no Seek-setup.exe")?;
+    let url = format!("{RELEASES}/download/v{}/Seek-setup.exe", r.version);
     let setup = std::env::temp_dir().join(format!("Seek-setup-{}.exe", r.version));
     let mut res = ureq::get(url).header("User-Agent", "seek-updater").call().map_err(|e| format!("Download failed: {e}"))?;
     let bytes = res.body_mut().with_config().limit(200 << 20).read_to_vec().map_err(|e| format!("Download failed: {e}"))?;
@@ -78,5 +76,19 @@ mod tests {
         assert!(super::is_newer("0.2.1", "0.2.0"));
         assert!(!super::is_newer("v0.2.0", "0.2.0"));
         assert!(!super::is_newer("garbage", "0.1.0"));
+    }
+
+    #[test]
+    fn version_from_redirect() {
+        assert_eq!(super::version_in("https://github.com/Aayush-shrma/seek/releases/tag/v0.3.2"), Some("0.3.2"));
+        assert_eq!(super::version_in("https://github.com/Aayush-shrma/seek/releases"), None);
+        assert_eq!(super::version_in("https://github.com/x/releases/tag/v../../evil"), None);
+    }
+
+    /// cargo test --release live_latest -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_latest() {
+        println!("{:?}", super::latest().unwrap());
     }
 }

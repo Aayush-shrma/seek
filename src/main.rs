@@ -404,8 +404,8 @@ fn look_get(core: State<'_, Arc<Core>>) -> Look {
 
 /// Check GitHub for a newer Seek. Remembers it for the tray and for auto-install.
 fn check_update(app: &AppHandle) -> Result<Option<update::Release>, String> {
-    let r = update::latest()?;
-    let newer = update::is_newer(&r.version, env!("CARGO_PKG_VERSION")).then_some(r);
+    let version = update::latest()?;
+    let newer = update::is_newer(&version, env!("CARGO_PKG_VERSION")).then(|| update::Release { notes: update::notes(&version), version });
     *app.state::<Arc<Core>>().update.lock().unwrap() = newer.clone();
     if let (Some(r), Some(item)) = (&newer, app.try_state::<UpdateItem>()) {
         let _ = item.0.set_text(format!("Install update {}…", r.version));
@@ -643,6 +643,24 @@ fn toggle(app: &AppHandle) {
     let _ = w.emit("shown", ());
 }
 
+/// tray-icon gives up silently if Windows refuses the icon (e.g. at login, before the taskbar is ready), leaving Seek
+/// running with no tray icon. Every 10 s: if the shell has no position for it (an icon in the ^ overflow still has one),
+/// send our tray window the TaskbarCreated message, whose handler removes and re-adds the icon.
+#[cfg(windows)]
+fn tray_watchdog(app: AppHandle) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, RegisterWindowMessageW};
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        let Some(tray) = app.tray_by_id("seek") else { continue };
+        if let Ok((None, h)) = tray.with_inner_tray_icon(|t| (t.rect(), t.window_handle() as isize)) {
+            unsafe {
+                let _ = PostMessageW(Some(HWND(h as _)), RegisterWindowMessageW(windows::core::w!("TaskbarCreated")), WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let cfg_dir = app.path().app_config_dir()?;
     let data_dir = app.path().app_data_dir()?;
@@ -698,7 +716,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let sep = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&show, &reindex, &settings, &auto, &updates, &sep, &uninstall, &quit])?;
     let auto2 = auto.clone();
-    TrayIconBuilder::new()
+    TrayIconBuilder::with_id("seek")
         .icon(app.default_window_icon().cloned().ok_or("no icon")?)
         .tooltip("Seek")
         .menu(&menu)
@@ -739,6 +757,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     if let Some(w) = app.get_webview_window("main") {
         dark_frame(&w);
+    }
+    #[cfg(windows)]
+    {
+        let app = app.handle().clone();
+        std::thread::spawn(move || tray_watchdog(app));
     }
     {
         let app = app.handle().clone();

@@ -132,6 +132,7 @@ function setCur(i) { if (menu) menu.sel = i; else sel = i; }
 
 let domRows = [];     // row elements on screen, in order
 let rowByKey = new Map();
+let wasMenu = false;  // rows animate in only when the list appears or the menu opens/closes, not on every keystroke
 
 function makeRow() {
   const el = document.createElement('div');
@@ -178,6 +179,8 @@ function render() {
   const els = [];
   const seen = new Map();
   let fresh = 0;
+  const animate = domRows.length === 0 || wasMenu !== !!menu;
+  wasMenu = !!menu;
   rs.forEach((r, i) => {
     let k = menu ? `m:${r.id}` : `${r.kind}\0${r.path || r.title}`;
     const n = seen.get(k) || 0; seen.set(k, n + 1);
@@ -187,7 +190,7 @@ function render() {
     if (el) old.delete(k); else el = makeRow();
     el._i = i;
     fillRow(el, r, i);
-    if (isNew) {
+    if (isNew && animate) {
       // first time this row is shown: fade/slide it in, staggered a little
       el.classList.add('fresh');
       el.style.animationDelay = `${Math.min(fresh++, 9) * 12}ms`;
@@ -210,7 +213,7 @@ function render() {
   box.classList.toggle('has-rows', rs.length > 0);
   renderGhost();
   renderFoot();
-  paintSel(!(rs.length && fresh === rs.length));
+  paintSel(!(rs.length && (fresh === rs.length || animate)));
   fit();
 }
 
@@ -266,18 +269,32 @@ async function run() {
   error = '';
   renderGhost();
   const ask = (files) => invoke('search', { q, files }).catch((e) => { error = String(e); return []; });
-  // apps/calc/commands come back instantly; file hits follow a few ms later
+  let first = true; // a new keystroke selects the top hit; a later refresh keeps what the user arrowed to
+  const show = (list) => {
+    const keep = !first && sel && items[sel]?.path;
+    first = false;
+    items = list; menu = null; armed = null;
+    sel = Math.max(0, keep ? list.findIndex((i) => i.path === keep) : 0);
+    render();
+  };
+  const withFiles = q.trim() && !/^(\/|>|g )/.test(q.trimStart());
+  // both at once: apps/calc/commands answer instantly, file hits a few ms later
+  const fullP = withFiles ? ask(true) : null;
   const fast = await ask(false);
   if (my !== seq) return; // a newer keystroke already answered
-  items = fast; sel = 0; menu = null; armed = null;
-  render();
-  if (!q.trim() || /^(\/|>|g )/.test(q.trimStart())) return;
-  const full = await ask(true);
+  if (!fullP) return show(fast);
+  // usually the files are quick too: then render once, so the list doesn't shrink and regrow on every keystroke
+  const full = await Promise.race([fullP, new Promise((r) => setTimeout(() => r(null), 60))]);
   if (my !== seq) return;
-  const keep = items[sel]?.path;
-  items = full;
-  sel = Math.max(0, sel && keep ? full.findIndex((i) => i.path === keep) : 0);
-  render();
+  if (full) return show(full);
+  // files are slow this time: show apps now, keeping the earlier file rows that still match so the list holds its height
+  const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const old = items.filter((i) => (i.kind === 'file' || i.kind === 'dir') && terms.every((t) => i.title.toLowerCase().includes(t)));
+  const web = fast.filter((i) => i.kind === 'web');
+  show([...fast.filter((i) => i.kind !== 'web'), ...old, ...web]);
+  const late = await fullP;
+  if (my !== seq) return;
+  show(late);
 }
 
 async function act(item, action) {

@@ -8,7 +8,7 @@ Press **Alt+Space**. Runs on Windows and Linux (Tauri: Rust backend + HTML UI).
 From PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/Aayush-shrma/seek/main/get.ps1 | iex
+irm https://raw.githubusercontent.com/Aayush-shrma/seek/main/install.ps1 | iex
 ```
 
 Or download **Seek-setup.exe** from the [latest release](https://github.com/Aayush-shrma/seek/releases/latest) and run it. Either way it installs for your user only (no admin), starts at login, and opens with Alt+Space. Running the command again updates Seek.
@@ -83,10 +83,10 @@ Windows (MSVC or MinGW toolchain):
 
 ```
 cargo build --release
-powershell -ExecutionPolicy Bypass -File .\install.ps1
+powershell -ExecutionPolicy Bypass -File .\install-dev.ps1
 ```
 
-`install.ps1` copies the build to `%LOCALAPPDATA%\Programs\Seek`, starts it at login and turns off Flow Launcher's autostart (it reads the build folder from `cargo metadata`). Skip it to just run `target\release\seek.exe`.
+`install-dev.ps1` copies the build to `%LOCALAPPDATA%\Programs\Seek`, starts it at login and turns off Flow Launcher's autostart (it reads the build folder from `cargo metadata`). Skip it to just run `target\release\seek.exe`.
 
 With the MinGW toolchain, the project path must not contain spaces (MinGW's dlltool breaks on them). If it does, point the build elsewhere with a local, untracked `.cargo/config.toml`:
 
