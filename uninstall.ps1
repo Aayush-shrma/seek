@@ -33,7 +33,7 @@ Step 'Removing the app' {
     Start-Process $un -ArgumentList '/S', "_?=$dir" -Wait
     Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
   }
-  # a copy installed from source with install.ps1
+  # a copy installed from source with install-dev.ps1
   Remove-Item (Join-Path $env:LOCALAPPDATA 'Programs\Seek') -Recurse -Force -ErrorAction SilentlyContinue
   Remove-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name Seek -ErrorAction SilentlyContinue
 }
