@@ -4,7 +4,7 @@
 
 use memchr::memmem;
 use notify::{event::ModifyKind, event::RenameMode, EventKind, RecursiveMode, Watcher};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -219,7 +219,7 @@ pub fn score(ln: &[u8], terms: &[Vec<u8>], path_pen: i32, dir: bool) -> i32 {
         s += 25; // things you launch beat same-named folders
     }
     if dir {
-        s += 8;
+        s += DIR_BONUS;
     }
     s
 }
@@ -298,6 +298,7 @@ pub fn default_roots() -> Vec<PathBuf> {
 }
 
 const MAX_DELTA: usize = 20_000;
+const DIR_BONUS: i32 = 8;
 
 /// Changes seen by the file watcher since the last full scan.
 #[derive(Default)]
@@ -405,22 +406,31 @@ impl Files {
             return vec![];
         }
         let ix = self.ix.read().unwrap().clone();
-        let d = self.delta.lock().unwrap();
         // over-fetch so deleted files can be dropped without leaving the list short
-        let mut out: Vec<FileHit> = ix
-            .find(&terms, limit + d.removed.len().min(50))
-            .into_iter()
-            .map(|(i, score)| FileHit { path: ix.path(i), dir: ix.dir[i as usize], score })
-            .filter(|h| !d.removed.contains_key(&h.path))
-            .collect();
-        for p in d.added.keys() {
-            let Some(name) = p.file_name() else { continue };
-            let ln = name.to_string_lossy().as_bytes().to_ascii_lowercase();
-            if terms.iter().all(|t| memmem::find(&ln, t).is_some()) && !out.iter().any(|h| &h.path == p) {
-                let pen = p.ancestors().skip(1).filter_map(|a| a.file_name()).fold(3, |pen, a| child_pen(pen, &a.to_string_lossy().as_bytes().to_ascii_lowercase()));
-                out.push(FileHit { score: score(&ln, &terms, pen, p.is_dir()), dir: p.is_dir(), path: p.clone() });
+        let extra = self.delta.lock().unwrap().removed.len().min(50);
+        let mut out: Vec<FileHit> = ix.find(&terms, limit + extra).into_iter().map(|(i, score)| FileHit { path: ix.path(i), dir: ix.dir[i as usize], score }).collect();
+        let mut added: Vec<(PathBuf, i32)> = vec![];
+        {
+            // the watcher needs this lock too: no disk access while holding it
+            let d = self.delta.lock().unwrap();
+            out.retain(|h| !d.removed.contains_key(&h.path));
+            let known: HashSet<&PathBuf> = out.iter().map(|h| &h.path).collect();
+            for p in d.added.keys() {
+                let Some(name) = p.file_name() else { continue };
+                let ln = name.to_string_lossy().as_bytes().to_ascii_lowercase();
+                if terms.iter().all(|t| memmem::find(&ln, t).is_some()) && !known.contains(p) {
+                    let pen = p.ancestors().skip(1).filter_map(|a| a.file_name()).fold(3, |pen, a| child_pen(pen, &a.to_string_lossy().as_bytes().to_ascii_lowercase()));
+                    added.push((p.clone(), score(&ln, &terms, pen, false)));
+                }
             }
         }
+        // a short query matches thousands of changes: only the ones that can make the list are looked up on disk
+        added.sort_by_key(|(_, s)| -s);
+        added.truncate(limit);
+        out.extend(added.into_iter().map(|(path, s)| {
+            let dir = path.is_dir();
+            FileHit { score: s + if dir { DIR_BONUS } else { 0 }, dir, path }
+        }));
         out.sort_by_key(|h| -h.score);
         out.truncate(limit);
         out
@@ -460,6 +470,20 @@ mod tests {
         assert_eq!(back.name(long), "AbC".repeat(40), "real names survive save + load");
         let _ = std::fs::remove_file(f);
     }
+}
+
+/// One letter matches nearly every recent change; that must not stall the searches behind it.
+#[cfg(test)]
+#[test]
+fn many_recent_changes_stay_fast() {
+    let f = Files { ix: Default::default(), delta: Default::default(), progress: AtomicUsize::new(0), building: AtomicBool::new(false), cache: PathBuf::new(), roots: vec![], watchers: Default::default() };
+    let dir = std::env::temp_dir().join("seek-none");
+    f.delta.lock().unwrap().added.extend((0..MAX_DELTA).map(|i| (dir.join(format!("test{i}.txt")), Instant::now())));
+    let t = Instant::now();
+    assert_eq!(f.search("t", 40).len(), 40);
+    let took = t.elapsed();
+    println!("{MAX_DELTA} changes: {took:?}");
+    assert!(took.as_millis() < 500, "took {took:?}");
 }
 
 /// cargo test --release bench_rebuild -- --ignored --nocapture
