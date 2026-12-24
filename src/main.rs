@@ -146,6 +146,8 @@ struct Core {
     history: Mutex<History>,
     history_path: PathBuf,
     hotkey_error: Mutex<Option<String>>,
+    /// The latest keystroke the UI searched for (its `seq`); older file searches are skipped.
+    newest: std::sync::atomic::AtomicU64,
     /// A newer release found by the background check.
     update: Mutex<Option<update::Release>>,
 }
@@ -215,7 +217,7 @@ impl Core {
             out.push(item("url", format!("Open {url}"), "Open in browser", url, 120));
         }
         for a in self.apps.read().unwrap().iter() {
-            if let Some(s) = apps::score(&a.lname, &lq) {
+            if let Some(s) = a.score(&lq) {
                 // apps beat files only on a real match; scattered letters ("goon" in "pgAdmin documentation") don't
                 let base = if s > 70 { 300 } else { 0 };
                 out.push(item("app", &a.name, "", &a.target, base + s + hist.boost(&lq, &a.target)));
@@ -262,8 +264,15 @@ impl Core {
 }
 
 #[tauri::command]
-async fn search(core: State<'_, Arc<Core>>, q: String, files: bool) -> Result<Vec<Item>, String> {
-    Ok(core.search(&q, files))
+async fn search(core: State<'_, Arc<Core>>, q: String, files: bool, seq: u64) -> Result<Vec<Item>, String> {
+    core.newest.fetch_max(seq, Relaxed);
+    if !files {
+        return Ok(core.search(&q, false));
+    }
+    // off the async workers: on a PC with few cores, slow file searches would otherwise block the next keystroke's answer
+    let core = core.inner().clone();
+    let run = move || if seq < core.newest.load(Relaxed) { vec![] } else { core.search(&q, true) }; // the UI drops outdated answers anyway
+    tauri::async_runtime::spawn_blocking(run).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -684,6 +693,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         history_path,
         hotkey_error: Mutex::new(None),
         update: Mutex::new(None),
+        newest: Default::default(),
         cfg_path,
         cfg: RwLock::new(cfg.clone()),
     });
