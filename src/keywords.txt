@@ -1,0 +1,177 @@
+# What people type when they mean an app but don't type its name. Read by apps.rs.
+#   app name; another app | most typical word, other word, a phrase
+# Lowercase. A name also covers its versions ("python" matches "python 3.14 (64-bit)"). List each app once.
+# The first keyword ranks highest: keep it to what the app is really for.
+
+# --- Windows ---
+notepad | text, text editor, txt, write, plain text, notes, edit text
+wordpad | rich text, rtf, text editor, write
+paint | draw, drawing, image editor, picture, sketch, mspaint, crop, edit photo
+calculator | math, calc, maths, sum, add, percent, convert units
+terminal | command line, console, shell, cmd, powershell, command prompt, prompt, bash
+command prompt | cmd, command line, console, terminal, shell, dos
+windows powershell; powershell | shell, terminal, command line, console, pwsh, script
+task manager | processes, taskmgr, cpu usage, kill app, end task, memory usage, ram usage, startup apps, performance
+file explorer | files, folders, my computer, this pc, explorer, documents, browse files
+settings | preferences, options, wifi, bluetooth, display, sound settings, personalization, windows update, wallpaper, system settings
+control panel | settings, uninstall programs, programs and features, network settings, devices
+snipping tool | screenshot, screen capture, snip, print screen, record screen, screen recorder, capture
+snip & sketch | screenshot, screen capture, print screen
+steps recorder | record steps, psr, screenshot
+photos | pictures, images, gallery, image viewer, edit photo, view photos
+camera | webcam, take photo, selfie, record video
+clock | alarm, timer, stopwatch, time, world clock, focus
+alarms & clock | alarm, timer, stopwatch, time
+calendar | schedule, events, date, appointments, meetings
+mail | email, inbox, gmail, message
+media player | music, video player, play music, play video, mp3, songs, movies
+windows media player; windows media player legacy | music, video player, mp3, wmplayer, songs
+movies & tv | video player, films, watch
+sound recorder; voice recorder | record audio, microphone, voice memo, record voice, mic
+sticky notes | notes, reminders, memo, note taking, post it
+registry editor | regedit, regkey, hkey
+services | services.msc, background services, startup services
+event viewer | logs, error log, crash log, eventvwr
+device manager | drivers, hardware, devmgmt
+disk cleanup | clean disk, free space, delete temp files, storage, clean up
+defragment and optimize drives | defrag, optimize drive, trim ssd
+disk management | partitions, format drive, diskmgmt
+computer management | disk management, device manager, partitions, compmgmt, users
+performance monitor | perfmon, performance, counters
+resource monitor | cpu usage, disk usage, network usage, resmon, memory usage
+system information | specs, pc specs, msinfo32, hardware info, bios version
+system configuration | msconfig, safe mode, boot, startup
+task scheduler | schedule, automate, cron, taskschd
+windows security; windows defender | antivirus, virus, defender, malware, firewall, virus scan, protection
+windows defender firewall with advanced security | firewall, ports, block app
+windows memory diagnostic | ram test, memory test
+remote desktop connection | rdp, mstsc, remote pc, connect to pc
+quick assist | remote help, screen share, remote support
+phone link; your phone | mobile, android, iphone, sms, connect phone
+character map | special characters, symbols, unicode, fonts
+on-screen keyboard | virtual keyboard, osk, touch keyboard
+magnifier | zoom, enlarge, accessibility
+narrator | screen reader, accessibility, read aloud
+live captions | subtitles, captions, transcribe
+voice access | voice control, dictation, speech
+microsoft store | app store, download apps, get apps, install apps
+microsoft clipchamp; clipchamp | video editor, edit video, trim video, movie maker
+microsoft to do | todo, tasks, to-do list, reminders, checklist
+windows backup | backup, restore, sync
+recovery drive | recovery usb, repair, boot usb
+print management | printers, print queue
+weather | forecast, temperature, rain, climate
+maps | directions, navigation, location
+news | headlines, articles
+game bar; xbox game bar | record game, overlay, record gameplay, fps counter
+xbox | games, game pass, gaming
+solitaire & casual games | cards, card game, games
+feedback hub | report bug, send feedback
+get help | support, troubleshoot
+copilot | ai, chatbot, assistant, ask ai
+nvidia control panel | graphics settings, gpu, refresh rate, resolution, display settings
+nvidia app; geforce experience | graphics driver, gpu, driver update, graphics card, game settings
+nvidia broadcast | noise removal, background blur, microphone, webcam
+intel graphics software; intel® graphics software | gpu, graphics settings, graphics driver
+amd software | graphics driver, gpu, radeon, driver update
+
+# --- Office and documents ---
+word | document, docx, doc, essay, write document, letter, report
+excel | spreadsheet, xlsx, sheets, csv, table, xls
+powerpoint | presentation, slides, pptx, ppt, slideshow
+onenote | notes, notebook, note taking
+outlook | email, mail, calendar, inbox, contacts
+access | database, accdb
+microsoft teams | meeting, video call, chat, work chat, conference
+onedrive | cloud, cloud storage, backup, sync
+libreoffice writer | document, docx, word, write document
+libreoffice calc | spreadsheet, excel, xlsx, csv
+libreoffice impress | presentation, powerpoint, slides, pptx
+libreoffice | office, document, word, excel
+adobe acrobat; adobe acrobat reader; foxit pdf reader; sumatrapdf; okular; document viewer | pdf, pdf reader, open pdf, document
+calibre | ebook, epub, books, kindle
+
+# --- Browsers and mail ---
+google chrome; firefox; brave; microsoft edge; opera; opera gx; vivaldi; chromium; zen browser; arc; librewolf; internet explorer; epiphany | browser, internet, web browser, web, online, website
+tor browser | private browser, onion, anonymous, browser
+thunderbird; proton mail; mailspring | email, mail, inbox
+
+# --- Chat and calls ---
+discord | chat, voice chat, voice call, server, messages
+whatsapp; telegram; telegram desktop; signal; messenger; viber | chat, messages, messaging, texting, call
+slack | chat, work chat, messages, team chat
+zoom; zoom workplace; skype; google meet; webex | meeting, video call, conference, call
+
+# --- Code ---
+visual studio code; vscodium; cursor; windsurf; zed; sublime text; antigravity | code, code editor, coding, ide, programming, editor
+visual studio | ide, c#, c++, coding, programming, code
+notepad++ | text editor, text, code editor, txt, editor
+intellij idea; pycharm; webstorm; clion; rider; eclipse; netbeans; android studio; rustrover; goland; phpstorm | ide, coding, programming, code
+idle | python editor, python ide
+vim; neovim; gvim; emacs | text editor, code editor, editor
+python | coding, programming, interpreter
+github desktop; git gui; gitkraken; sourcetree; fork | version control, commit, repository, git
+git bash; git cmd | terminal, shell, command line, bash
+docker desktop | containers, container
+postman; insomnia; bruno | api, http requests, rest api, test api
+mysql workbench; mysql workbench 8.0 ce; dbeaver; datagrip; pgadmin 4; heidisql; tableplus; db browser | database, sql, db, query
+mysql | database, sql
+wsl; ubuntu; debian; kali linux | linux, bash, terminal, shell
+t3 code; opencode; claude; chatgpt; gemini; perplexity; lm studio; ollama; jan | ai, chatbot, assistant, llm, ask ai
+
+# --- Music, video, images ---
+spotify; apple music; itunes; youtube music; tidal; deezer; amazon music; foobar2000; winamp; musicbee; rhythmbox; audacious | music, songs, audio, playlist, mp3
+vlc; vlc media player; mpv; mpc-hc; potplayer; kmplayer; celluloid; totem | video player, video, movies, play video, mp4, mkv
+stremio; netflix; prime video; disney+; plex; kodi; jellyfin media player | movies, tv shows, series, watch, streaming, films
+obs studio; streamlabs desktop; bandicam; camtasia | record screen, screen recorder, stream, streaming, recording, capture
+sharex; greenshot; lightshot; flameshot; screenshot | screen capture, screenshot, snip, print screen
+davinci resolve; capcut; adobe premiere pro; kdenlive; shotcut; openshot; vegas pro; filmora | video editor, edit video, video editing, cut video
+adobe after effects | motion graphics, animation, visual effects, vfx
+blender | 3d, 3d modeling, animation, render
+adobe photoshop; gimp; paint.net; krita; affinity photo; photopea; pixlr | photo editor, edit photo, image editor, picture, drawing
+adobe lightroom; darktable; rawtherapee | photo editing, raw photos, edit photo
+adobe illustrator; inkscape; affinity designer; coreldraw | vector, logo, illustration, svg
+adobe express photos; canva | design, poster, edit photo, graphics
+figma | ui design, design, prototype, mockup
+irfanview; imageglass; ristretto image viewer; image viewer; eog; gwenview | pictures, images, view photos, photo
+audacity | audio editor, record audio, edit audio, sound editor
+fl studio; ableton live; reaper; lmms; cubase | make music, music production, beats, daw
+handbrake | convert video, compress video, video converter
+
+# --- Games ---
+steam; epic games launcher; riot client; ea app; ubisoft connect; gog galaxy; battle.net; hoyoplay; heroic games launcher; lutris | games, game launcher, gaming, play
+tlauncher; modrinth app; prism launcher; curseforge; minecraft launcher; multimc | minecraft, mods, games
+bluestacks; msi app player; ldplayer; noxplayer | android emulator, emulator, android, mobile games
+
+# --- Tools ---
+7-zip; 7-zip file manager; winrar; peazip; hatchzip; bandizip; file roller; ark | unzip, zip, extract, rar, archive, compress
+qbittorrent; utorrent; bittorrent; transmission; deluge | torrent, download, magnet
+proton vpn; nordvpn; expressvpn; surfshark; mullvad vpn; windscribe; openvpn gui; cloudflare one client; wireguard; tailscale | vpn, private internet, change ip
+bitwarden; 1password; keepass; keepassxc; lastpass; proton pass; dashlane | passwords, password manager, login, vault
+obsidian; notion; evernote; joplin; logseq; simplenote | notes, note taking, knowledge base, wiki
+dropbox; google drive; mega; megasync; nextcloud; icloud; icloud drive | cloud, cloud storage, sync, backup
+teamviewer; anydesk; parsec; rustdesk | remote desktop, remote control, remote pc
+oracle virtualbox; vmware workstation; vmware workstation pro; vmware workstation player; hyper-v manager | virtual machine, vm, emulator
+windirstat; wiztree; treesize free; disk usage analyzer | disk space, storage, disk usage, big files
+revo uninstaller; geek uninstaller; bulk crap uninstaller | remove app, uninstall programs, delete app
+aomei partition assistant; minitool partition wizard; gparted; disks | partitions, partition, format drive, disk
+ccleaner; bleachbit | clean disk, junk, free space, cleaner
+malwarebytes; avast free antivirus; avg antivirus; kaspersky; bitdefender; norton | antivirus, virus, malware, virus scan
+lghub; logitech g hub; razer synapse; corsair icue; steelseries gg | mouse settings, keyboard settings, rgb, dpi, macros
+lenovo vantage; armoury crate; msi center; dell command | laptop settings, battery, fan, driver update
+hwinfo64; hwmonitor; core temp; msi afterburner; cpu-z; gpu-z | temperature, cpu temperature, hardware info, overclock, specs
+latencymon | audio latency, dpc latency, stutter
+wallpaper engine; lively wallpaper | background, live wallpaper, desktop background
+op auto clicker | autoclick, click bot
+power automate | automation, macros, workflow
+rufus; balenaetcher; ventoy | bootable usb, flash usb, iso, usb
+everything; flow launcher | file search, find files, search
+
+# --- Linux desktop ---
+files; nautilus; dolphin; thunar; thunar file manager; nemo | file manager, folders, explorer
+text editor; gedit; kate; mousepad; xed; kwrite | notepad, txt, write, notes
+konsole; xfce terminal; alacritty; kitty; gnome terminal; ghostty; wezterm; warp | command line, console, shell, cmd, terminal
+system monitor; gnome system monitor | task manager, processes, cpu usage, memory usage
+bluetooth manager | wireless, pair device, headphones
+volume control; pavucontrol | sound, audio, speakers, microphone
+tweaks; gnome tweaks | appearance, fonts, themes, customize

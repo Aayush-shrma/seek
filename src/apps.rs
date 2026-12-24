@@ -8,6 +8,77 @@ pub struct App {
     pub lname: String,
     /// .lnk / .desktop path, or `shell:AppsFolder\<AUMID>` for Store apps.
     pub target: String,
+    /// What people type when they mean this app ("text" for Notepad), most typical first: keywords.txt, its exe name, .desktop keywords.
+    pub kw: Vec<String>,
+    /// Lowercase description from its shortcut.
+    pub desc: String,
+}
+
+impl App {
+    fn new(name: String, target: String) -> App {
+        let lname = name.to_lowercase();
+        App { kw: keywords(&lname), lname, name, target, desc: String::new() }
+    }
+
+    fn add_kw(&mut self, k: &str) {
+        let k = k.trim().to_lowercase();
+        if !k.is_empty() && k != self.lname && !self.kw.contains(&k) {
+            self.kw.push(k);
+        }
+    }
+
+    /// Best match of a lowercase query on the name or, failing a good one, on what the app is for.
+    pub fn score(&self, q: &str) -> Option<i32> {
+        let name = score(&self.lname, q);
+        if name.is_some_and(|s| s >= 160) {
+            return name;
+        }
+        name.max(self.meaning(q))
+    }
+
+    fn meaning(&self, q: &str) -> Option<i32> {
+        if q.len() < 2 {
+            return None;
+        }
+        if let Some(i) = self.kw.iter().position(|k| k == q) {
+            // an app's most typical word beats other apps that merely contain it ("text": Notepad before "Add Text: Adobe…")
+            return Some(if i == 0 { 140 } else { 115 });
+        }
+        if q.len() < 3 {
+            return None;
+        }
+        if let Some(i) = self.kw.iter().position(|k| k.starts_with(q)) {
+            return Some(if i == 0 { 105 } else { 95 });
+        }
+        // every typed word starts a word of the name, keywords or description: "edit photos", "email calendar"
+        let starts = |text: &str, t: &str| text.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(t));
+        let terms: Vec<&str> = q.split_whitespace().filter(|t| t.len() >= 3).collect();
+        let known = |t: &str| starts(&self.lname, t) || self.kw.iter().any(|k| starts(k, t));
+        if !terms.is_empty() && terms.iter().all(|t| known(t) || (t.len() >= 4 && starts(&self.desc, t))) {
+            // one word found only in a description is a weak hint: 60 keeps it below real matches and good file hits
+            return Some(if terms.len() > 1 || known(terms[0]) { 76 } else { 60 });
+        }
+        // misspelled keyword: "brwoser"
+        let qc: Vec<char> = q.chars().collect();
+        let max = if qc.len() >= 8 { 2 } else { 1 };
+        (qc.len() >= 5 && self.kw.iter().any(|k| k.len().abs_diff(q.len()) <= max && edits(&qc, &k.chars().collect::<Vec<_>>()) <= max)).then_some(72)
+    }
+}
+
+/// keywords.txt lines are `app name; other app | keyword, keyword`. A name also covers its versions ("python" → "python 3.14
+/// (64-bit)"), but not other things named after it ("python 3.14 manuals", "steam support center").
+fn keywords(lname: &str) -> Vec<String> {
+    let version = |rest: &str| rest.is_empty() || (rest.starts_with(' ') && !rest.split('(').next().unwrap_or("").chars().any(char::is_alphabetic));
+    let mut best: (usize, &str) = (0, "");
+    for l in include_str!("keywords.txt").lines().filter(|l| !l.starts_with('#')) {
+        let Some((names, kw)) = l.split_once('|') else { continue };
+        for n in names.split(';').map(str::trim) {
+            if n.len() > best.0 && lname.strip_prefix(n).is_some_and(version) {
+                best = (n.len(), kw);
+            }
+        }
+    }
+    best.1.split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect()
 }
 
 fn files_with_ext(dir: &Path, exts: &[&str]) -> Vec<PathBuf> {
@@ -37,23 +108,34 @@ pub fn load() -> Vec<App> {
             if l.contains("uninstall") || apps.iter().any(|a| a.lname == l) {
                 continue;
             }
-            apps.push(App { lname: l, name, target: p.to_string_lossy().into() });
+            apps.push(App::new(name, p.to_string_lossy().into()));
         }
     }
     // Store/UWP apps (Calculator, Settings, ...) are not .lnk files; Get-StartApps lists them.
+    // The shortcuts' exe names and descriptions make "winword" and "email" findable.
     let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json -Compress"])
+        .args(["-NoProfile", "-NonInteractive", "-Command", "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $w=New-Object -ComObject WScript.Shell; $links=@(foreach($r in $env:ProgramData,$env:APPDATA){ Get-ChildItem (Join-Path $r 'Microsoft\\Windows\\Start Menu\\Programs') -Recurse -Filter *.lnk -ErrorAction SilentlyContinue | ForEach-Object { $k=$w.CreateShortcut($_.FullName); [pscustomobject]@{p=$_.FullName;t=$k.TargetPath;a=$k.Arguments;d=$k.Description} } }); @{apps=@(Get-StartApps);links=$links} | ConvertTo-Json -Compress -Depth 3"])
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output();
     if let Ok(out) = out {
-        if let Ok(serde_json::Value::Array(list)) = serde_json::from_slice(&out.stdout) {
-            for v in list {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+            for k in v["links"].as_array().into_iter().flatten() {
+                let Some(a) = apps.iter_mut().find(|a| k["p"] == a.target.as_str()) else { continue };
+                // with arguments the exe is a host for something else (a browser opening one site, cmd running a script)
+                if k["a"].as_str().unwrap_or("").is_empty() {
+                    if let Some(exe) = k["t"].as_str().map(Path::new).filter(|t| t.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))).and_then(|t| t.file_stem()) {
+                        a.add_kw(&exe.to_string_lossy());
+                    }
+                }
+                a.desc = k["d"].as_str().unwrap_or("").to_lowercase();
+            }
+            for v in v["apps"].as_array().into_iter().flatten() {
                 let (Some(name), Some(id)) = (v["Name"].as_str(), v["AppID"].as_str()) else { continue };
                 let l = name.to_lowercase();
                 if l.contains("uninstall") || apps.iter().any(|a| a.lname == l) || id.starts_with("http") {
                     continue;
                 }
-                apps.push(App { name: name.into(), lname: l, target: format!("shell:AppsFolder\\{id}") });
+                apps.push(App::new(name.into(), format!("shell:AppsFolder\\{id}")));
             }
         }
     }
@@ -77,6 +159,7 @@ pub fn load() -> Vec<App> {
         for p in files_with_ext(&d, &["desktop"]) {
             let Ok(text) = std::fs::read_to_string(&p) else { continue };
             let mut name = None;
+            let (mut kw, mut desc) = (vec![], String::new());
             let mut hidden = false;
             let mut in_entry = false;
             for line in text.lines() {
@@ -85,6 +168,10 @@ pub fn load() -> Vec<App> {
                 } else if in_entry {
                     if let Some(v) = line.strip_prefix("Name=") {
                         name.get_or_insert(v.to_string());
+                    } else if let Some(v) = line.strip_prefix("Keywords=").or_else(|| line.strip_prefix("GenericName=")) {
+                        kw.extend(v.split(';').map(str::to_string));
+                    } else if let Some(v) = line.strip_prefix("Comment=") {
+                        desc = v.to_lowercase();
                     } else if line == "NoDisplay=true" || line == "Hidden=true" || line == "Type=Link" {
                         hidden = true;
                     }
@@ -95,7 +182,9 @@ pub fn load() -> Vec<App> {
             if hidden || apps.iter().any(|a| a.lname == l) {
                 continue;
             }
-            apps.push(App { name, lname: l, target: p.to_string_lossy().into() });
+            let mut a = App { desc, ..App::new(name, p.to_string_lossy().into()) };
+            kw.iter().for_each(|k| a.add_kw(k));
+            apps.push(a);
         }
     }
     apps
@@ -181,7 +270,7 @@ fn edits(a: &[char], b: &[char]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::score;
+    use super::{score, App};
     #[test]
     fn fuzzy() {
         assert!(score("visual studio code", "vsc").is_some());
@@ -201,10 +290,46 @@ mod tests {
         assert_eq!(score("paint", "pain"), Some(160 - 5 / 4), "exact paths untouched");
         assert_eq!(score("word", "wxd"), None, "short queries stay strict");
     }
+    #[test]
+    fn meaning() {
+        let app = |n: &str| App::new(n.into(), String::new());
+        let notepad = app("Notepad");
+        assert!(notepad.score("text") > app("Add Text: Adobe Express Photos").score("text"));
+        assert!(app("Text Editor").score("text") > notepad.score("text"), "a name starting with it still wins");
+        assert!(app("Google Chrome").score("browser").unwrap() > 100);
+        assert!(app("Google Chrome").score("brwoser").unwrap() > 70, "misspelled keyword");
+        assert_eq!(app("Notepad").score("browser"), None);
+        assert!(!app("Python 3.14 (64-bit)").kw.is_empty() && app("Python 3.14 Manuals (64-bit)").kw.is_empty());
+        let mut outlook = app("Outlook (classic)");
+        outlook.desc = "manage your email, schedules, contacts, and to-dos.".into();
+        assert!(outlook.score("schedules").is_some(), "found by its description");
+        let mut word = app("Word");
+        word.add_kw("WINWORD");
+        assert!(word.score("winword").is_some(), "found by its exe name");
+    }
+    #[test]
+    fn keyword_file_is_valid() {
+        let mut seen = std::collections::HashSet::new();
+        for l in include_str!("keywords.txt").lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            assert_eq!(l.matches('|').count(), 1, "{l}");
+            assert_eq!(l, l.to_lowercase(), "lowercase only");
+            l.split('|').next().unwrap().split(';').for_each(|n| assert!(seen.insert(n.trim()), "listed twice: {n}"));
+        }
+    }
 }
 #[cfg(test)]
 #[test]
 #[ignore]
 fn list_apps() {
-    for a in load() { println!("{} => {}", a.name, a.target); }
+    // cargo test --release list_apps -- --ignored --nocapture
+    let t = std::time::Instant::now();
+    let apps = load();
+    println!("{} apps in {:?}", apps.len(), t.elapsed());
+    for q in "text;browser;brwoser;email;music;video;photo;edit photos;code;coding;terminal;turminal;cmd;taskmgr;winword;spreadsheet;excell;presentation;screenshot;record screen;calculator;math;chat;games;notes;files;clean disk;antivirus;password;wifi;draw;time;ai;t;te".split(';') {
+        let t = std::time::Instant::now();
+        let mut hits: Vec<_> = apps.iter().filter_map(|a| a.score(q).map(|s| (s, &a.name))).collect();
+        let took = t.elapsed();
+        hits.sort_by_key(|h| -h.0);
+        println!("{q:>14} {took:>9.1?}  {}", hits.iter().take(5).map(|(s, n)| format!("{n} {s}")).collect::<Vec<_>>().join(" | "));
+    }
 }

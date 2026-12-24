@@ -14,7 +14,7 @@ let items = [];      // search results
 let sel = 0;
 let menu = null;     // { item, acts, sel } while the actions menu is open
 let armed = null;    // row waiting for a second Enter to confirm
-let seq = 0;
+let seq = Date.now(); // not 0: the backend skips anything older than the newest it has seen, also after a page reload
 let info = { os: 'windows' };
 let error = '';
 let lastMouse = [0, 0];
@@ -214,16 +214,17 @@ function render() {
   renderGhost();
   renderFoot();
   paintSel(!(rs.length && (fresh === rs.length || animate)));
+  if (animate) scrollToSel();
   fit();
 }
 
 function placeGlider(live) {
   const el = domRows[cur()];
   if (!el) { glider.style.opacity = '0'; return; }
-  const lr = list.getBoundingClientRect(), er = el.getBoundingClientRect();
   if (!live) glider.classList.add('snap');
-  glider.style.width = `${er.width}px`;
-  glider.style.transform = `translate(${er.left - lr.left + list.scrollLeft}px, ${er.top - lr.top + list.scrollTop}px)`;
+  // offsets, not getBoundingClientRect: a row still sliding in would be measured a few px too low
+  glider.style.width = `${el.offsetWidth}px`;
+  glider.style.transform = `translate(${el.offsetLeft}px, ${el.offsetTop}px)`;
   glider.style.opacity = '1';
   if (!live) { void glider.offsetWidth; glider.classList.remove('snap'); }
 }
@@ -235,6 +236,10 @@ function paintSel(live = true) {
     el.setAttribute('aria-selected', on);
   });
   placeGlider(live);
+}
+
+// only for the keyboard and the actions menu: hovering a half-visible row must not move the list under the mouse
+function scrollToSel() {
   domRows[cur()]?.scrollIntoView({ block: 'nearest' });
 }
 
@@ -268,13 +273,14 @@ async function run() {
   const q = input.value;
   error = '';
   renderGhost();
-  const ask = (files) => invoke('search', { q, files }).catch((e) => { error = String(e); return []; });
+  const ask = (files) => invoke('search', { q, files, seq: my }).catch((e) => { error = String(e); return []; });
   let first = true; // a new keystroke selects the top hit; a later refresh keeps what the user arrowed to
-  const show = (list) => {
+  const show = (found) => {
     const keep = !first && sel && items[sel]?.path;
+    if (first) list.scrollTop = 0;
     first = false;
-    items = list; menu = null; armed = null;
-    sel = Math.max(0, keep ? list.findIndex((i) => i.path === keep) : 0);
+    items = found; menu = null; armed = null;
+    sel = Math.max(0, keep ? found.findIndex((i) => i.path === keep) : 0);
     render();
   };
   const withFiles = q.trim() && !/^(\/|>|g )/.test(q.trimStart());
@@ -337,6 +343,7 @@ function move(d) {
   setCur((cur() + d + n) % n);
   armed = null;
   paintSel();
+  scrollToSel();
 }
 
 input.addEventListener('input', run);
