@@ -1,8 +1,9 @@
 //! Everything-style file name index.
-//! All names live in one big `\0`-separated byte buffer, so a search is a single
-//! memmem scan over a few dozen MB, which finishes in milliseconds even with millions of files.
+//! All names live in one big `\0`-separated byte buffer, so a search is a memmem scan over a few dozen MB,
+//! split over a few threads. A file is stored right after its folder, so files need no bookkeeping of their own:
+//! an entry is just the position of its name, and only folders have a table.
 
-use memchr::memmem;
+use memchr::{memchr, memmem, memrchr};
 use notify::{event::ModifyKind, event::RenameMode, EventKind, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -19,18 +20,25 @@ const NOISE: &[&[u8]] = &[
     b".rustup", b".npm", b"proc", b"usr", b"lib", b"share", b"system32", b"syswow64", b".local",
 ];
 
+/// Entries are identified by where their name starts in `lower`.
 #[derive(Default)]
 pub struct Index {
     /// Every name, lowercased (shortcut: ASCII only, so non-Latin names match case-sensitively).
     lower: Vec<u8>,
     /// One bit per byte of `lower`: was an ASCII capital. Rebuilds real names for display at 1/8 the cost of a copy.
     upper: Vec<u64>,
-    starts: Vec<u32>,
+    /// Folders in the order of `lower`. Everything between two folders is a file in the first one.
+    folder: Vec<u32>,
+    /// The folder each folder is in, as an index into these tables.
     parent: Vec<u32>,
-    dir: Vec<bool>,
-    /// Path penalty per entry (depth + noise folders), so scoring a hit never walks its parents.
+    /// Path penalty (depth + noise folders) of what's inside each folder, so scoring a hit never walks its parents.
     pen: Vec<i16>,
+    count: usize,
 }
+
+/// Below this many bytes of names, starting threads costs more than it saves.
+const PARALLEL_FROM: usize = 2 << 20;
+const THREADS: usize = 4;
 
 /// Penalty a child pays for living under `parent_lname` (which itself pays `parent_pen`).
 fn child_pen(parent_pen: i32, parent_lname: &[u8]) -> i32 {
@@ -43,24 +51,36 @@ impl Index {
     fn shrink(&mut self) {
         self.lower.shrink_to_fit();
         self.upper.shrink_to_fit();
-        self.starts.shrink_to_fit();
+        self.folder.shrink_to_fit();
         self.parent.shrink_to_fit();
-        self.dir.shrink_to_fit();
         self.pen.shrink_to_fit();
     }
 
-    fn push(&mut self, name: &str, parent: u32, dir: bool) -> u32 {
-        let id = self.starts.len() as u32;
-        self.lower.push(0);
-        self.starts.push(self.lower.len() as u32);
-        for b in name.bytes() {
-            self.push_byte(b);
-        }
+    fn push_name(&mut self, name: &[u8]) -> u32 {
+        self.push_byte(0);
+        let at = self.lower.len() as u32;
+        name.iter().for_each(|&b| self.push_byte(b));
+        self.count += 1;
+        at
+    }
+    /// Add a file to the folder added last.
+    fn push_file(&mut self, name: &[u8]) {
+        self.push_name(name);
+    }
+    /// Returns the folder's index, for its subfolders.
+    fn push_folder(&mut self, name: &[u8], parent: u32) -> u32 {
+        let at = self.push_name(name);
+        self.folder.push(at);
         self.parent.push(parent);
-        self.dir.push(dir);
-        let pen = if parent == NONE { 0 } else { child_pen(self.pen[parent as usize] as i32, self.lname(parent)) };
-        self.pen.push(pen.min(i16::MAX as i32) as i16);
-        id
+        self.push_pen();
+        self.folder.len() as u32 - 1
+    }
+    /// Work out `pen` for the next folder that has none yet (parents come before their subfolders).
+    fn push_pen(&mut self) {
+        let f = self.pen.len();
+        let own = self.parent[f] as usize;
+        let own = if own < f { self.pen[own] as i32 } else { 0 };
+        self.pen.push(child_pen(own, self.lname(self.folder[f])).min(i16::MAX as i32) as i16);
     }
     fn push_byte(&mut self, b: u8) {
         let at = self.lower.len();
@@ -77,24 +97,33 @@ impl Index {
         r.map(|at| if self.upper[at / 64] >> (at % 64) & 1 == 1 { self.lower[at].to_ascii_uppercase() } else { self.lower[at] }).collect()
     }
     pub fn len(&self) -> usize {
-        self.starts.len()
+        self.count
     }
-    fn end(&self, i: usize) -> usize {
-        self.starts.get(i + 1).map(|&n| n as usize - 1).unwrap_or(self.lower.len())
+    fn end(&self, at: usize) -> usize {
+        memchr(0, &self.lower[at..]).map_or(self.lower.len(), |n| at + n)
     }
-    fn name(&self, i: u32) -> String {
-        let i = i as usize;
-        String::from_utf8(self.cased(self.starts[i] as usize..self.end(i))).unwrap_or_else(|_| "?".into())
+    fn name(&self, at: u32) -> String {
+        String::from_utf8(self.cased(at as usize..self.end(at as usize))).unwrap_or_else(|_| "?".into())
     }
-    fn lname(&self, i: u32) -> &[u8] {
-        let i = i as usize;
-        &self.lower[self.starts[i] as usize..self.end(i)]
+    fn lname(&self, at: u32) -> &[u8] {
+        &self.lower[at as usize..self.end(at as usize)]
     }
-    pub fn path(&self, mut i: u32) -> PathBuf {
+    /// The entry's own folder if it is one, else the folder it's in.
+    fn folder_of(&self, at: u32) -> usize {
+        self.folder.partition_point(|&f| f <= at) - 1
+    }
+    pub fn is_dir(&self, at: u32) -> bool {
+        self.folder.binary_search(&at).is_ok()
+    }
+    pub fn path(&self, at: u32) -> PathBuf {
         let mut parts = vec![];
-        while i != NONE {
-            parts.push(self.name(i));
-            i = self.parent[i as usize];
+        let mut f = self.folder_of(at) as u32;
+        if self.folder[f as usize] != at {
+            parts.push(self.name(at));
+        }
+        while f != NONE {
+            parts.push(self.name(self.folder[f as usize]));
+            f = self.parent[f as usize];
         }
         let mut p = PathBuf::from(parts.pop().unwrap_or_default());
         for s in parts.iter().rev() {
@@ -104,21 +133,49 @@ impl Index {
     }
 
     /// Every entry whose name contains all terms, best `limit` first.
-    pub fn find(&self, terms: &[Vec<u8>], limit: usize) -> Vec<(u32, i32)> {
-        let Some(main) = terms.iter().max_by_key(|t| t.len()) else { return vec![] };
-        let finder = memmem::Finder::new(main);
+    pub fn find(&self, q: &Query, limit: usize) -> Vec<(u32, i32)> {
+        let n = self.lower.len();
+        if n == 0 || q.terms.is_empty() {
+            return vec![];
+        }
+        let parts = if n < PARALLEL_FROM { 1 } else { THREADS };
+        // cut between names: each part starts at a separator
+        let mut cuts: Vec<usize> = (0..parts).map(|i| self.end(n / parts * i)).collect();
+        cuts.push(n);
+        let mut hits = std::thread::scope(|s| {
+            let rest: Vec<_> = cuts[1..].windows(2).map(|c| s.spawn(|| self.find_in(c[0], c[1], q, limit))).collect();
+            let mut hits = self.find_in(cuts[0], cuts[1], q, limit);
+            rest.into_iter().for_each(|t| hits.extend(t.join().unwrap()));
+            hits
+        });
+        top(&mut hits, limit);
+        hits.sort_unstable_by_key(best_first);
+        hits
+    }
+
+    /// The best `limit` hits among the names in `lower[at..to]`, in any order.
+    fn find_in(&self, mut at: usize, to: usize, q: &Query, limit: usize) -> Vec<(u32, i32)> {
         let mut hits = vec![];
-        let mut at = 0;
-        while let Some(p) = finder.find(&self.lower[at..]) {
+        let mut f = 0; // the first folder after the current entry; hits come in order, so it only moves forward
+        while let Some(p) = q.terms[q.main].find(&self.lower[at..to]) {
             let pos = at + p;
-            let i = self.starts.partition_point(|&s| s as usize <= pos) - 1;
-            at = self.end(i) + 1; // each entry is checked once
-            let ln = self.lname(i as u32);
-            if terms.iter().all(|t| memmem::find(ln, t).is_some()) {
-                hits.push((i as u32, score(ln, terms, self.pen[i] as i32, self.dir[i])));
+            let start = memrchr(0, &self.lower[at..pos]).map_or(at, |n| at + n + 1);
+            let end = self.end(pos);
+            at = end; // each entry is checked once
+            // usually a few folders on; a rare term can skip thousands
+            let near = self.folder[f..].iter().take(8).take_while(|&&x| x as usize <= start).count();
+            f += near;
+            if near == 8 {
+                f += self.folder[f..].partition_point(|&x| x as usize <= start);
             }
-            if at >= self.lower.len() {
-                break;
+            let dir = self.folder[f - 1] as usize == start;
+            let inside = if dir { self.parent[f - 1] } else { f as u32 - 1 };
+            let pen = if inside == NONE { 0 } else { self.pen[inside as usize] as i32 };
+            if let Some(s) = q.score(&self.lower[start..end], Some(pos - start), pen, dir) {
+                hits.push((start as u32, s));
+                if hits.len() >= limit + 4096 {
+                    top(&mut hits, limit); // a single letter matches most files: keep the list short
+                }
             }
         }
         top(&mut hits, limit);
@@ -134,24 +191,21 @@ impl Index {
         }
         touch(&self.lower);
         touch(&self.upper);
-        touch(&self.starts);
+        touch(&self.folder);
         touch(&self.parent);
-        touch(&self.dir);
         touch(&self.pen);
     }
 
     fn save(&self, path: &Path) -> std::io::Result<()> {
         let mut w = BufWriter::new(std::fs::File::create(path)?);
-        w.write_all(b"SEEK1")?;
+        w.write_all(b"SEEK2")?;
         w.write_all(&(self.lower.len() as u64).to_le_bytes())?;
         for chunk in (0..self.lower.len()).step_by(1 << 20) {
             w.write_all(&self.cased(chunk..(chunk + (1 << 20)).min(self.lower.len())))?;
         }
-        w.write_all(&(self.starts.len() as u64).to_le_bytes())?;
-        for (i, s) in self.starts.iter().enumerate() {
-            w.write_all(&s.to_le_bytes())?;
-            w.write_all(&self.parent[i].to_le_bytes())?;
-            w.write_all(&[self.dir[i] as u8])?;
+        w.write_all(&(self.folder.len() as u64).to_le_bytes())?;
+        for v in self.folder.iter().chain(&self.parent) {
+            w.write_all(&v.to_le_bytes())?;
         }
         w.flush()
     }
@@ -160,7 +214,7 @@ impl Index {
         let mut r = BufReader::new(std::fs::File::open(path)?);
         let mut magic = [0u8; 5];
         r.read_exact(&mut magic)?;
-        if &magic != b"SEEK1" {
+        if &magic != b"SEEK1" && &magic != b"SEEK2" {
             return Err(std::io::ErrorKind::InvalidData.into());
         }
         let mut n = [0u8; 8];
@@ -169,67 +223,114 @@ impl Index {
         r.read_exact(&mut names)?;
         r.read_exact(&mut n)?;
         let count = u64::from_le_bytes(n) as usize;
-        let (mut starts, mut parent, mut dir) = (Vec::with_capacity(count), Vec::with_capacity(count), Vec::with_capacity(count));
-        let mut rec = [0u8; 9];
-        for _ in 0..count {
-            r.read_exact(&mut rec)?;
-            starts.push(u32::from_le_bytes(rec[0..4].try_into().unwrap()));
-            parent.push(u32::from_le_bytes(rec[4..8].try_into().unwrap()));
-            dir.push(rec[8] != 0);
+        if &magic == b"SEEK1" {
+            return Index::load_v1(r, &names, count);
         }
+        let mut u32s = || -> std::io::Result<Vec<u32>> {
+            let mut b = [0u8; 4];
+            (0..count).map(|_| r.read_exact(&mut b).map(|_| u32::from_le_bytes(b))).collect()
+        };
+        let (folder, parent) = (u32s()?, u32s()?);
         // the file keeps real names; split them into lowercase + capital bits in place
         let mut upper = vec![0u64; names.len().div_ceil(64)];
+        let mut entries = 0;
         for (at, b) in names.iter_mut().enumerate() {
+            entries += (*b == 0) as usize;
             if b.is_ascii_uppercase() {
                 upper[at / 64] |= 1 << (at % 64);
                 *b = b.to_ascii_lowercase();
             }
         }
-        let mut ix = Index { lower: names, upper, starts, parent, dir, pen: Vec::with_capacity(count) };
+        let mut ix = Index { lower: names, upper, folder, parent, pen: Vec::with_capacity(count), count: entries };
+        ix.shrink();
+        (0..count).for_each(|_| ix.push_pen());
+        Ok(ix)
+    }
+
+    /// The cache of Seek 0.3.4 and older: (name start, parent entry, is a folder) per entry, files anywhere after their folder.
+    /// Read once after updating, so search works during the first rescan.
+    fn load_v1(mut r: impl Read, names: &[u8], count: usize) -> std::io::Result<Index> {
+        let mut starts = Vec::with_capacity(count);
+        let (mut folders, mut files) = (vec![], vec![]); // (parent entry, entry)
+        let mut rec = [0u8; 9];
         for i in 0..count {
-            let p = ix.parent[i];
-            // parents are always stored before their children, so their penalty is already known
-            let pen = if p == NONE || p as usize >= i { 0 } else { child_pen(ix.pen[p as usize] as i32, ix.lname(p)) };
-            ix.pen.push(pen.min(i16::MAX as i32) as i16);
+            r.read_exact(&mut rec)?;
+            starts.push(u32::from_le_bytes(rec[0..4].try_into().unwrap()) as usize);
+            let parent = u32::from_le_bytes(rec[4..8].try_into().unwrap());
+            if rec[8] != 0 { &mut folders } else { &mut files }.push((parent, i as u32));
         }
+        files.sort_unstable();
+        let mut files = files.into_iter().peekable();
+        let name = |i: u32| &names[starts[i as usize]..starts.get(i as usize + 1).map_or(names.len(), |n| n - 1)];
+        let mut ix = Index::default();
+        for &(parent, i) in &folders {
+            let parent = folders.binary_search_by_key(&parent, |f| f.1).map_or(NONE, |f| f as u32);
+            ix.push_folder(name(i), parent);
+            while let Some((_, file)) = files.next_if(|f| f.0 == i) {
+                ix.push_file(name(file));
+            }
+        }
+        ix.shrink();
         Ok(ix)
     }
 }
 
-/// Higher is better. Exact/prefix/word matches beat mid-word matches; short, shallow, non-noise paths win.
-pub fn score(ln: &[u8], terms: &[Vec<u8>], path_pen: i32, dir: bool) -> i32 {
-    let mut s = 0;
-    for t in terms {
-        let pos = memmem::find(ln, t).unwrap_or(0);
-        s += if ln == t.as_slice() {
-            120
-        } else if pos == 0 && ln.get(t.len()) == Some(&b'.') {
-            110 // "chrome" vs "chrome.exe"
-        } else if pos == 0 {
-            70
-        } else if !ln[pos - 1].is_ascii_alphanumeric() {
-            45
-        } else {
-            20
-        };
-    }
-    s -= (ln.len() as i32) / 3;
-    s -= path_pen;
-    if ln.ends_with(b".exe") || ln.ends_with(b".lnk") || ln.ends_with(b".appimage") {
-        s += 25; // things you launch beat same-named folders
-    }
-    if dir {
-        s += DIR_BONUS;
-    }
-    s
+/// A search, prepared once instead of for every name it's compared to.
+pub struct Query<'a> {
+    terms: Vec<memmem::Finder<'a>>,
+    /// The longest term: the rarest, so the one to scan for.
+    main: usize,
 }
 
+impl<'a> Query<'a> {
+    pub fn new(terms: &'a [Vec<u8>]) -> Query<'a> {
+        // no name contains the separator
+        let terms = if terms.iter().any(|t| t.contains(&0)) { &[] } else { terms };
+        Query { terms: terms.iter().map(memmem::Finder::new).collect(), main: (0..terms.len()).max_by_key(|&i| terms[i].len()).unwrap_or(0) }
+    }
+
+    /// None if a term is missing. Higher is better: exact/prefix/word matches beat mid-word matches; short, shallow,
+    /// non-noise paths win. `main_at`: where the main term first occurs, if already known.
+    fn score(&self, ln: &[u8], main_at: Option<usize>, path_pen: i32, dir: bool) -> Option<i32> {
+        let mut s = 0;
+        for (i, t) in self.terms.iter().enumerate() {
+            let pos = main_at.filter(|_| i == self.main).or_else(|| t.find(ln))?;
+            let len = t.needle().len();
+            s += if pos == 0 && ln.len() == len {
+                120
+            } else if pos == 0 && ln.get(len) == Some(&b'.') {
+                110 // "chrome" vs "chrome.exe"
+            } else if pos == 0 {
+                70
+            } else if !ln[pos - 1].is_ascii_alphanumeric() {
+                45
+            } else {
+                20
+            };
+        }
+        s -= (ln.len() as i32) / 3;
+        s -= path_pen;
+        if ln.ends_with(b".exe") || ln.ends_with(b".lnk") || ln.ends_with(b".appimage") {
+            s += 25; // things you launch beat same-named folders
+        }
+        if dir {
+            s += DIR_BONUS;
+        }
+        Some(s)
+    }
+}
+
+/// Ties go to the entry stored first, so equal results never swap places.
+fn best_first(h: &(u32, i32)) -> (i32, u32) {
+    (-h.1, h.0)
+}
+
+/// Keep the best `limit`, in any order.
 fn top(hits: &mut Vec<(u32, i32)>, limit: usize) {
     if hits.len() > limit {
-        hits.select_nth_unstable_by_key(limit, |h| -h.1);
+        hits.select_nth_unstable_by_key(limit, best_first);
         hits.truncate(limit);
     }
-    hits.sort_by_key(|h| -h.1);
 }
 
 pub fn lower_terms(q: &str) -> Vec<Vec<u8>> {
@@ -244,23 +345,24 @@ fn skip_dir(p: &Path) -> bool {
 pub fn build(roots: &[PathBuf], progress: &AtomicUsize, like: Option<&Index>) -> Index {
     let mut ix = Index::default();
     if let Some(o) = like {
-        let (n, b) = (o.len() + o.len() / 32, o.lower.len() + o.lower.len() / 32);
+        let (n, b) = (o.folder.len() + o.folder.len() / 32, o.lower.len() + o.lower.len() / 32);
         ix.lower.reserve_exact(b);
         ix.upper.reserve_exact(b / 64 + 1);
-        ix.starts.reserve_exact(n);
+        ix.folder.reserve_exact(n);
         ix.parent.reserve_exact(n);
-        ix.dir.reserve_exact(n);
         ix.pen.reserve_exact(n);
     }
     for root in roots {
         // jwalk yields depth-first, so an entry's parent is the latest folder one level up: a stack, not a path map
-        let mut stack = vec![ix.push(&root.to_string_lossy(), NONE, true)];
+        let mut stack = vec![ix.push_folder(root.to_string_lossy().as_bytes(), NONE)];
         // the walk is disk-bound: 4 threads are as fast as 12 and queue fewer listings in memory
         let walk = jwalk::WalkDir::new(root).parallelism(jwalk::Parallelism::RayonNewPool(4))
             .skip_hidden(false)
             .follow_links(false)
             .process_read_dir(|_, _, _, children| {
-                children.retain(|c| c.as_ref().map(|e| !skip_dir(&e.path())).unwrap_or(false))
+                children.retain(|c| c.as_ref().map(|e| !skip_dir(&e.path())).unwrap_or(false));
+                // files first: the index needs them right after their folder, before any subfolder
+                children.sort_by_key(|c| c.as_ref().is_ok_and(|e| e.file_type.is_dir()));
             });
         for e in walk.into_iter().flatten() {
             if e.depth == 0 {
@@ -268,10 +370,12 @@ pub fn build(roots: &[PathBuf], progress: &AtomicUsize, like: Option<&Index>) ->
             }
             stack.truncate(e.depth);
             let Some(&pid) = stack.last() else { continue };
-            let is_dir = e.file_type.is_dir();
-            let id = ix.push(&e.file_name.to_string_lossy(), pid, is_dir);
-            if is_dir {
-                stack.push(id);
+            let name = e.file_name.to_string_lossy();
+            if e.file_type.is_dir() {
+                stack.push(ix.push_folder(name.as_bytes(), pid));
+            } else {
+                debug_assert_eq!(pid as usize, ix.folder.len() - 1);
+                ix.push_file(name.as_bytes());
             }
             progress.fetch_add(1, Relaxed);
         }
@@ -300,10 +404,16 @@ pub fn default_roots() -> Vec<PathBuf> {
 const MAX_DELTA: usize = 20_000;
 const DIR_BONUS: i32 = 8;
 
+/// `Index::pen` for a path that isn't in the index yet.
+fn path_pen(p: &Path) -> i32 {
+    p.ancestors().skip(1).filter_map(|a| a.file_name()).fold(3, |pen, a| child_pen(pen, &a.to_string_lossy().as_bytes().to_ascii_lowercase()))
+}
+
 /// Changes seen by the file watcher since the last full scan.
 #[derive(Default)]
 struct Delta {
-    added: HashMap<PathBuf, Instant>,
+    /// With the path penalty, worked out once here instead of on every keystroke.
+    added: HashMap<PathBuf, (Instant, i32)>,
     removed: HashMap<PathBuf, Instant>,
 }
 
@@ -351,7 +461,7 @@ impl Files {
             let _ = ix.save(&me.cache);
             *me.ix.write().unwrap() = Arc::new(ix);
             let mut d = me.delta.lock().unwrap();
-            d.added.retain(|_, t| *t >= started);
+            d.added.retain(|_, (t, _)| *t >= started);
             d.removed.retain(|_, t| *t >= started);
             drop(d);
             me.building.store(false, Relaxed);
@@ -369,7 +479,7 @@ impl Files {
                 let now = Instant::now();
                 let add = |d: &mut Delta, p: &PathBuf| {
                     d.removed.remove(p);
-                    d.added.insert(p.clone(), now);
+                    d.added.insert(p.clone(), (now, path_pen(p)));
                 };
                 let rm = |d: &mut Delta, p: &PathBuf| {
                     d.added.remove(p);
@@ -405,28 +515,39 @@ impl Files {
         if terms.is_empty() {
             return vec![];
         }
+        let q = Query::new(&terms);
         let ix = self.ix.read().unwrap().clone();
         // over-fetch so deleted files can be dropped without leaving the list short
         let extra = self.delta.lock().unwrap().removed.len().min(50);
-        let mut out: Vec<FileHit> = ix.find(&terms, limit + extra).into_iter().map(|(i, score)| FileHit { path: ix.path(i), dir: ix.dir[i as usize], score }).collect();
+        let mut out: Vec<FileHit> = ix.find(&q, limit + extra).into_iter().map(|(at, score)| FileHit { path: ix.path(at), dir: ix.is_dir(at), score }).collect();
         let mut added: Vec<(PathBuf, i32)> = vec![];
         {
             // the watcher needs this lock too: no disk access while holding it
             let d = self.delta.lock().unwrap();
             out.retain(|h| !d.removed.contains_key(&h.path));
             let known: HashSet<&PathBuf> = out.iter().map(|h| &h.path).collect();
-            for p in d.added.keys() {
-                let Some(name) = p.file_name() else { continue };
-                let ln = name.to_string_lossy().as_bytes().to_ascii_lowercase();
-                if terms.iter().all(|t| memmem::find(&ln, t).is_some()) && !known.contains(p) {
-                    let pen = p.ancestors().skip(1).filter_map(|a| a.file_name()).fold(3, |pen, a| child_pen(pen, &a.to_string_lossy().as_bytes().to_ascii_lowercase()));
-                    added.push((p.clone(), score(&ln, &terms, pen, false)));
+            let mut ln = vec![]; // reused: this runs for every change on every keystroke
+            let mut found: Vec<(&PathBuf, i32)> = vec![];
+            for (p, (_, pen)) in &d.added {
+                let full = p.as_os_str().as_encoded_bytes();
+                let name = &full[full.iter().rposition(|&b| std::path::is_separator(b as char)).map_or(0, |n| n + 1)..];
+                if name.is_empty() {
+                    continue;
                 }
+                ln.clear();
+                ln.extend(name.iter().map(u8::to_ascii_lowercase));
+                found.extend(q.score(&ln, None, *pen, false).map(|s| (p, s)));
             }
+            // a short query matches thousands of changes: only the ones that can make the list are copied and looked up on disk
+            let best = |(p, s): &(&PathBuf, i32)| (-s, p.as_os_str().len());
+            let keep = limit + known.len();
+            if found.len() > keep {
+                found.select_nth_unstable_by_key(keep, best);
+                found.truncate(keep);
+            }
+            found.sort_unstable_by(|a, b| best(a).cmp(&best(b)).then_with(|| a.0.as_os_str().cmp(b.0.as_os_str())));
+            added.extend(found.into_iter().filter(|(p, _)| !known.contains(p)).take(limit).map(|(p, s)| (p.clone(), s)));
         }
-        // a short query matches thousands of changes: only the ones that can make the list are looked up on disk
-        added.sort_by_key(|(_, s)| -s);
-        added.truncate(limit);
         out.extend(added.into_iter().map(|(path, s)| {
             let dir = path.is_dir();
             FileHit { score: s + if dir { DIR_BONUS } else { 0 }, dir, path }
@@ -444,31 +565,75 @@ mod tests {
     #[test]
     fn index_find_and_paths() {
         let mut ix = Index::default();
-        let root = ix.push(if cfg!(windows) { "C:\\" } else { "/" }, NONE, true);
-        let users = ix.push("Users", root, true);
-        let docs = ix.push("Docs", users, true);
-        ix.push("Report Final.PDF", docs, false);
-        ix.push("report.txt", users, false);
-        let nm = ix.push("node_modules", users, true);
-        ix.push("report.js", nm, false);
+        let root = ix.push_folder(if cfg!(windows) { b"C:\\" } else { b"/" }, NONE);
+        let users = ix.push_folder(b"Users", root);
+        ix.push_file(b"report.txt");
+        ix.push_folder(b"node_modules", users);
+        ix.push_file(b"report.js");
+        ix.push_folder(b"Docs", users);
+        ix.push_file(b"Report Final.PDF");
 
-        let hits = ix.find(&lower_terms("report"), 10);
+        let find = |ix: &Index, q: &str| ix.find(&Query::new(&lower_terms(q)), 10);
+        let hits = find(&ix, "report");
         assert_eq!(hits.len(), 3);
         assert_eq!(ix.name(hits[0].0), "report.txt"); // stem match, shallow
         assert_eq!(ix.name(hits[2].0), "report.js"); // inside node_modules ranks last
-        assert_eq!(ix.find(&lower_terms("FINAL rep"), 10).len(), 1);
-        assert!(ix.find(&lower_terms("nothing"), 10).is_empty());
+        assert_eq!(find(&ix, "FINAL rep").len(), 1);
+        assert!(find(&ix, "nothing").is_empty());
         let p = ix.path(hits[1].0);
+        assert!(ix.is_dir(find(&ix, "docs")[0].0) && !ix.is_dir(hits[1].0));
+        assert!(find(&ix, "report\0").is_empty(), "a name never contains the separator");
         assert!(p.ends_with("Users/Docs/Report Final.PDF") || p.ends_with("Users\\Docs\\Report Final.PDF"));
-        let long = ix.push(&"AbC".repeat(40), docs, false); // capitals across a 64-byte bit word
+        let long = ix.push_name("AbC".repeat(40).as_bytes()); // capitals across a 64-byte bit word
         assert_eq!(ix.name(long), "AbC".repeat(40));
 
         let f = std::env::temp_dir().join("seek-test.idx");
         ix.save(&f).unwrap();
         let back = Index::load(&f).unwrap();
-        assert_eq!(back.find(&lower_terms("report"), 10).len(), 3);
+        assert_eq!(find(&back, "report").len(), 3);
         assert_eq!(back.name(long), "AbC".repeat(40), "real names survive save + load");
+        assert_eq!((back.len(), &back.pen, &back.upper), (ix.len(), &ix.pen, &ix.upper));
+
+        // the old cache format: a file after a subfolder must still end up in its own folder
+        let names = b"\0C:\\\0Sub\0in.txt\0Out.txt";
+        let mut v1 = [&b"SEEK1"[..], &(names.len() as u64).to_le_bytes(), names, &4u64.to_le_bytes()].concat();
+        for (start, parent, dir) in [(1u32, NONE, 1u8), (5, 0, 1), (9, 1, 0), (16, 0, 0)] {
+            v1.extend([&start.to_le_bytes()[..], &parent.to_le_bytes(), &[dir]].concat());
+        }
+        std::fs::write(&f, v1).unwrap();
+        let old = Index::load(&f).unwrap();
+        assert_eq!(old.path(find(&old, "out")[0].0), Path::new("C:\\").join("Out.txt"));
+        assert_eq!(old.path(find(&old, "in.")[0].0), Path::new("C:\\").join("Sub").join("in.txt"));
         let _ = std::fs::remove_file(f);
+    }
+
+    /// The threaded search must return exactly what checking every name one by one does.
+    #[test]
+    fn threads_miss_nothing() {
+        let mut ix = Index::default();
+        let root = ix.push_folder(b"C:\\", NONE);
+        for d in 0..4000 {
+            ix.push_folder(format!("{}{d}", ["src", ".git", "Photos"][d % 3]).as_bytes(), if d % 2 == 0 { root } else { d as u32 });
+            (0..d % 90).for_each(|i| ix.push_file(format!("report {} of {d}.{}", i * d, ["txt", "exe", "pdf"][i % 3]).as_bytes()));
+        }
+        assert!(ix.lower.len() > PARALLEL_FROM);
+        for q in ["r", "7", "report", "git", "exe 77", "3999", "photos2", "zzz"] {
+            let terms = lower_terms(q);
+            let q = Query::new(&terms);
+            let mut all = vec![];
+            let mut at = 1;
+            while at < ix.lower.len() {
+                let f = ix.folder_of(at as u32);
+                let dir = ix.is_dir(at as u32);
+                let inside = if dir { ix.parent[f] } else { f as u32 };
+                let pen = if inside == NONE { 0 } else { ix.pen[inside as usize] as i32 };
+                all.extend(q.score(ix.lname(at as u32), None, pen, dir).map(|s| (at as u32, s)));
+                at = ix.end(at) + 1;
+            }
+            all.sort_by_key(best_first);
+            all.truncate(40);
+            assert_eq!(ix.find(&q, 40), all);
+        }
     }
 }
 
@@ -478,7 +643,7 @@ mod tests {
 fn many_recent_changes_stay_fast() {
     let f = Files { ix: Default::default(), delta: Default::default(), progress: AtomicUsize::new(0), building: AtomicBool::new(false), cache: PathBuf::new(), roots: vec![], watchers: Default::default() };
     let dir = std::env::temp_dir().join("seek-none");
-    f.delta.lock().unwrap().added.extend((0..MAX_DELTA).map(|i| (dir.join(format!("test{i}.txt")), Instant::now())));
+    f.delta.lock().unwrap().added.extend((0..MAX_DELTA).map(|i| (dir.join(format!("test{i}.txt")), (Instant::now(), 3))));
     let t = Instant::now();
     assert_eq!(f.search("t", 40).len(), 40);
     let took = t.elapsed();
@@ -515,11 +680,15 @@ fn bench_real_index() {
     let t = Instant::now();
     let ix = Index::load(&p).unwrap();
     println!("load {} entries in {:?}", ix.len(), t.elapsed());
+    println!("RAM: {} MB", (ix.lower.len() + ix.upper.len() * 8 + ix.folder.len() * 10) >> 20);
     for q in ["v", "va", "val", "valorant", "chrome", "report pdf", "a"] {
-        let t = Instant::now();
-        let n = ix.find(&lower_terms(q), 40).len();
-        println!("{q:>12}: {n} hits in {:?}", t.elapsed());
+        let terms = lower_terms(q);
+        let mut took: Vec<_> = (0..21).map(|_| {
+            let t = Instant::now();
+            std::hint::black_box(ix.find(&Query::new(&terms), 40));
+            t.elapsed()
+        }).collect();
+        took.sort();
+        println!("{q:>12}: median {:?}, worst {:?}", took[10], took[20]);
     }
-    let hits = ix.find(&lower_terms("chrome.exe"), 3);
-    hits.iter().for_each(|h| println!("{}", ix.path(h.0).display()));
 }
