@@ -95,7 +95,7 @@ pub fn request(target: String, preview: bool, answer: impl FnOnce(Icon) + Send +
 fn get(target: &str, preview: bool) -> Icon {
     let key = if preview {
         // a picture that was saved again needs a new preview
-        let t = std::fs::metadata(target).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        let t = std::fs::metadata(target).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
         format!("{PREVIEW}{t}:{target}")
     } else {
         cache_key(target)
@@ -117,8 +117,10 @@ pub fn prepare(file: PathBuf, apps: Vec<String>) {
     for a in apps {
         if old || cached(&a).is_none() {
             let icon = load(&a, false);
-            new |= icon.is_some();
-            keep(a, &icon);
+            if icon.is_some() { // else ask again when it's on screen: right after login Windows may not be ready
+                new = true;
+                keep(a, &icon);
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
     }

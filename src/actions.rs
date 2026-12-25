@@ -290,13 +290,8 @@ static BEFORE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::
 pub fn remember_window() {
     #[cfg(windows)]
     unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-        let w = GetForegroundWindow();
-        let mut pid = 0;
-        GetWindowThreadProcessId(w, Some(&mut pid));
-        if pid != std::process::id() {
-            BEFORE.store(w.0 as isize, std::sync::atomic::Ordering::Relaxed);
-        }
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        BEFORE.store(GetForegroundWindow().0 as isize, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
