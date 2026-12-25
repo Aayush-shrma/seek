@@ -91,7 +91,7 @@ fn terms_of(q: &str) -> Vec<String> {
 fn rank(body: &str, terms: &[String]) -> Option<i64> {
     let lb = body.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
     // words under 3 letters ("i", "to") are inside almost every text: they help the phrase, not the count
-    let long: Vec<&String> = terms.iter().filter(|t| t.len() >= 3).collect();
+    let long: Vec<&String> = terms.iter().filter(|t| t.chars().count() >= 3).collect();
     let pos: Vec<usize> = long.iter().filter_map(|t| lb.find(t.as_str())).collect();
     let need = if long.len() <= 2 { long.len() } else { long.len() - 1 };
     if pos.len() < need || pos.is_empty() {
@@ -191,7 +191,8 @@ impl Content {
         (self.ocr.load(Relaxed), self.pdf.load(Relaxed))
     }
 
-    /// New folders or switches from Settings, applied without a restart. Files no longer covered drop out on the next pass.
+    /// New folders or switches from Settings, applied without a restart. Files in removed folders drop out on the next pass;
+    /// what a switched-off kind already read is kept, so switching it back on doesn't read everything again.
     pub fn configure(self: &Arc<Self>, roots: Vec<PathBuf>, ocr: bool, pdf: bool) {
         *self.roots.write().unwrap() = with_captures(roots);
         self.ocr.store(ocr, Relaxed);
@@ -305,7 +306,12 @@ impl Content {
             loop {
                 match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     Ok(p) if p.as_os_str().is_empty() => break,
-                    Ok(p) => self.index_new(&c, &rx, p),
+                    Ok(p) => {
+                        self.index_new(&c, &rx, p);
+                        if self.rescan.load(Relaxed) {
+                            break; // it may have swallowed the wake-up for new settings
+                        }
+                    }
                     Err(RecvTimeoutError::Timeout) => break,
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
@@ -385,7 +391,8 @@ impl Content {
                 }
             }
         }
-        for gone in known.keys().filter(|k| !seen.contains(*k)) {
+        let switched_off = |p: &Path| kind_of(p, true, true).is_some() && kind_of(p, ocr, pdf).is_none() && roots.iter().any(|r| p.starts_with(r));
+        for gone in known.keys().filter(|k| !seen.contains(*k) && !switched_off(Path::new(k.as_str()))) {
             c.execute("DELETE FROM files WHERE path=?1", [gone])?;
             c.execute("DELETE FROM docs WHERE path=?1", [gone])?;
         }
@@ -653,6 +660,25 @@ mod tests {
         assert!(ct.search("bright", "pdf", 10)[0].snippet.contains("«bright»water"));
         drop(ct);
         let _ = std::fs::remove_file(db);
+    }
+
+    #[test]
+    fn switching_off_keeps_what_was_read() {
+        let dir = std::env::temp_dir().join(format!("seek-off-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ct = Content::new(dir.join("t.db"), vec![dir.clone()], false, false);
+        let c = open_db(&ct.db).unwrap();
+        store(&c, &dir.join("a.pdf"), "pdf", 1, "kept").unwrap();
+        store(&c, &std::env::temp_dir().join("seek-other-folder").join("b.pdf"), "pdf", 1, "folder was removed").unwrap();
+        let left = || c.query_row("SELECT group_concat(body) FROM docs", [], |r| r.get::<_, Option<String>>(0)).unwrap();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        ct.pass(&c, &rx).unwrap();
+        assert_eq!(left().as_deref(), Some("kept"));
+        ct.pdf.store(true, Relaxed);
+        ct.pass(&c, &rx).unwrap();
+        assert_eq!(left(), None, "on again: a file that's gone drops out");
+        drop((c, ct));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

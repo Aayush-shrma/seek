@@ -129,7 +129,10 @@ pub fn run(title: &str, target: &str) -> Result<bool, String> {
             let (exe, args) = split(&e.cmd).ok_or("Its uninstaller couldn't be read")?;
             // some MSI programs register "change" (/I) as their uninstall command
             let msi = exe.to_lowercase().ends_with("msiexec.exe");
-            let args = if msi { args.replacen("/I{", "/X{", 1).replacen("/i{", "/X{", 1) } else { args.to_string() };
+            let args = match args.get(..2) {
+                Some(i) if msi && i.eq_ignore_ascii_case("/i") => format!("/X{}", &args[2..]),
+                _ => args.to_string(),
+            };
             // ShellExecute: asks for administrator rights if the uninstaller wants them
             let r = unsafe { ShellExecuteW(None, PCWSTR::null(), &HSTRING::from(exe), &HSTRING::from(args), PCWSTR::null(), SW_SHOWNORMAL) };
             if r.0 as isize > 32 { Ok(false) } else { Err(format!("Couldn't start the uninstaller of {}", e.name)) }

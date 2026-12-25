@@ -360,10 +360,12 @@ impl Core {
         for (cmd, kind) in [("/img", "img"), ("/pdf", "pdf")] {
             if let Some(rest) = after(cmd) {
                 // empty query lists the newest files that contain text
-                let hits = self.content.search(rest, kind, max);
                 let (images, pdfs) = { let c = self.cfg.read().unwrap(); (c.ocr_images, c.index_pdfs) };
-                let on = if kind == "img" { images } else { pdfs };
-                let status = if on { self.content.status.lock().unwrap().clone() } else { "This is off: turn it on in Settings → Performance".into() };
+                if !(if kind == "img" { images } else { pdfs }) {
+                    return vec![item("info", "This is off", "Turn it on in Settings → Performance", "", 0)];
+                }
+                let hits = self.content.search(rest, kind, max);
+                let status = self.content.status.lock().unwrap().clone();
                 if hits.is_empty() {
                     return vec![item("info", if rest.is_empty() { "Nothing with text indexed yet" } else { "No matches" }, status, "", 0)];
                 }
@@ -893,13 +895,20 @@ fn settings_save(app: AppHandle, core: State<'_, Arc<Core>>, cfg: Config) -> Res
         }
         *core.hotkey_error.lock().unwrap() = None;
     }
+    // saved first: if that fails, nothing has changed yet
+    let saved = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string()).and_then(|j| std::fs::write(&core.cfg_path, j).map_err(|e| e.to_string()));
+    if let Err(e) = saved {
+        if cfg.hotkey != old.hotkey {
+            let _ = set_hotkey(&app, &old.hotkey);
+        }
+        return Err(format!("Couldn't save the settings: {e}"));
+    }
     if cfg.content_dirs != old.content_dirs || cfg.ocr_images != old.ocr_images || cfg.index_pdfs != old.index_pdfs {
         core.content.configure(cfg.content_dirs.clone(), cfg.ocr_images, cfg.index_pdfs);
     }
     core.clips.set_on(cfg.clipboard);
     core.content.readers.store(cfg.readers(), Relaxed);
     core.files.set_on(cfg.files);
-    std::fs::write(&core.cfg_path, serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let look_changed = cfg.look != old.look;
     *core.cfg.write().unwrap() = cfg.clone();
     if look_changed {

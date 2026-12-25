@@ -404,9 +404,9 @@
     }
     async function save(patch, msg = 'Saved') {
       const before = cfg;
-      cfg = { ...cfg, ...patch }; // now, so a second quick click builds on this one
-      try { await invoke('settings_save', { cfg }); if (msg) toast(msg); return true; }
-      catch (e) { cfg = before; toast(String(e), true); return false; }
+      const next = cfg = { ...cfg, ...patch }; // now, so a second quick click builds on this one
+      try { await invoke('settings_save', { cfg: next }); if (msg) toast(msg); return true; }
+      catch (e) { if (cfg === next) cfg = before; toast(String(e), true); return false; }
     }
 
     // ---------- feature switches (the same one can be on two pages) and modes ----------

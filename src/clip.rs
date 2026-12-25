@@ -1,6 +1,6 @@
 //! `/clip`: what was copied lately. Kept in memory only, so it's gone when Seek quits and never touches the disk.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,7 +40,8 @@ impl Clips {
             return;
         }
         let mut l = self.list.lock().unwrap();
-        let id = l.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+        static NEXT: AtomicU64 = AtomicU64::new(1); // never reused, so an outdated list can't act on another clip
+        let id = NEXT.fetch_add(1, Relaxed);
         l.retain(|c| c.text != text); // copied again: move it to the top
         l.insert(0, Clip { id, text, at: Instant::now() });
         l.truncate(MAX);
