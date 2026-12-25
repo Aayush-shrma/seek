@@ -1,7 +1,13 @@
-//! Tiny calculator: + - * / % ^, parentheses, sqrt/sin/cos/tan/log/ln/abs/round/floor/ceil, pi, e.
+//! Tiny calculator: + - * / % ^, parentheses, sqrt/sin/cos/tan/log/ln/abs/round/floor/ceil, pi, e,
+//! "20% of 50", "20% off 50" and unit conversion ("10 km in miles").
 
 pub fn eval(s: &str) -> Option<f64> {
+    let s = s.to_lowercase();
     let s = s.trim().trim_end_matches('=').trim();
+    if let Some((p, of)) = s.split_once("% of ").or_else(|| s.split_once("% off ")) {
+        let (p, of) = (number(p)?, number(of)?);
+        return Some(if s.contains("% off ") { of - of * p / 100.0 } else { of * p / 100.0 });
+    }
     // only fire for things that look like math, not plain numbers or words
     let mathy = s.chars().any(|c| "+-*/^%(".contains(c)) || s.contains("pi");
     if !mathy || !s.chars().any(|c| c.is_ascii_digit() || c == 'p' || c == 'e') {
@@ -20,6 +26,81 @@ pub fn fmt(v: f64) -> String {
         let s = format!("{:.10}", v);
         s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
+}
+
+/// A plain number or a sum.
+fn number(s: &str) -> Option<f64> {
+    let s = s.trim().replace(',', "");
+    s.parse().ok().filter(|v: &f64| v.is_finite()).or_else(|| eval(&s))
+}
+
+/// (kind, size in the kind's base unit, names; the first is shown)
+const UNITS: &[(u8, f64, &str)] = &[
+    (b'l', 0.001, "mm millimeter millimeters millimetre millimetres"),
+    (b'l', 0.01, "cm centimeter centimeters centimetre centimetres"),
+    (b'l', 1.0, "m meter meters metre metres"),
+    (b'l', 1000.0, "km kilometer kilometers kilometre kilometres"),
+    (b'l', 0.0254, "in inch inches"),
+    (b'l', 0.3048, "ft foot feet"),
+    (b'l', 0.9144, "yd yard yards"),
+    (b'l', 1609.344, "mi mile miles"),
+    (b'w', 0.001, "mg milligram milligrams"),
+    (b'w', 1.0, "g gram grams"),
+    (b'w', 1000.0, "kg kgs kilo kilos kilogram kilograms"),
+    (b'w', 1_000_000.0, "t tonne tonnes"),
+    (b'w', 28.349523125, "oz ounce ounces"),
+    (b'w', 453.59237, "lb lbs pound pounds"),
+    (b'w', 6350.29318, "st stone"),
+    (b'v', 1.0, "ml milliliter milliliters millilitre millilitres"),
+    (b'v', 1000.0, "l liter liters litre litres"),
+    (b'v', 4.92892159375, "tsp teaspoon teaspoons"),
+    (b'v', 14.78676478125, "tbsp tablespoon tablespoons"),
+    (b'v', 236.5882365, "cup cups"),
+    (b'v', 473.176473, "pt pint pints"),
+    (b'v', 3785.411784, "gal gallon gallons"),
+    (b't', 0.001, "ms millisecond milliseconds"),
+    (b't', 1.0, "s sec secs second seconds"),
+    (b't', 60.0, "min mins minute minutes"),
+    (b't', 3600.0, "h hr hrs hour hours"),
+    (b't', 86400.0, "d day days"),
+    (b't', 604800.0, "wk week weeks"),
+    (b't', 31_557_600.0, "yr year years"),
+    // 1024, like Windows counts file sizes
+    (b'd', 1.0, "B byte bytes"),
+    (b'd', 1024.0, "KB kilobyte kilobytes"),
+    (b'd', 1_048_576.0, "MB megabyte megabytes"),
+    (b'd', 1_073_741_824.0, "GB gigabyte gigabytes"),
+    (b'd', 1_099_511_627_776.0, "TB terabyte terabytes"),
+    (b's', 1.0, "km/h kmh kph"),
+    (b's', 1.609344, "mph"),
+    (b's', 3.6, "m/s mps"),
+    (b's', 1.852, "kn knot knots"),
+    // temperatures: the size is unused, see `convert`
+    (b'c', 0.0, "°C c celsius"),
+    (b'c', 0.0, "°F f fahrenheit"),
+    (b'c', 0.0, "K kelvin"),
+];
+
+/// "10 km in miles" → (6.21371, "mi")
+pub fn convert(s: &str) -> Option<(f64, &'static str)> {
+    let s = s.trim().to_lowercase();
+    let (left, to) = [" to ", " in ", " as "].iter().filter_map(|w| s.rsplit_once(w)).next()?;
+    let (n, from) = left.split_at(left.find(|c: char| c.is_alphabetic() || c == '°')?);
+    let unit = |u: &str| UNITS.iter().find(|x| x.2.split(' ').any(|n| n.to_lowercase() == u.trim()));
+    let (n, from, to) = (number(n)?, unit(from)?, unit(to)?);
+    let sym = |u: &'static str| u.split(' ').next().unwrap_or(u);
+    if from.0 != to.0 {
+        return None;
+    }
+    let v = if from.0 == b'c' {
+        let c = match sym(from.2) { "°F" => (n - 32.0) / 1.8, "K" => n - 273.15, _ => n };
+        match sym(to.2) { "°F" => c * 1.8 + 32.0, "K" => c + 273.15, _ => c }
+    } else {
+        n * from.1 / to.1
+    };
+    // 6 significant digits, at least 2 decimals
+    let digits = if v == 0.0 { 2 } else { (5 - v.abs().log10().floor() as i32).clamp(2, 10) };
+    Some((format!("{v:.*}", digits as usize).parse().ok()?, sym(to.2)))
 }
 
 struct P<'a> {
@@ -141,7 +222,24 @@ mod tests {
         assert_eq!(eval("chrome"), None);
         assert_eq!(eval("my-file"), None);
         assert_eq!(eval("1/0"), None);
+        assert_eq!(eval("20% of 50"), Some(10.0));
+        assert_eq!(eval("25% off 1,200"), Some(900.0));
+        assert_eq!(eval("best% of us"), None);
         assert_eq!(fmt(7.0 / 2.0), "3.5");
         assert_eq!(fmt(1.0 / 3.0), "0.3333333333");
+    }
+
+    #[test]
+    fn units() {
+        assert_eq!(convert("10 km in miles"), Some((6.21371, "mi")));
+        assert_eq!(convert("5 in in cm"), Some((12.7, "cm")));
+        assert_eq!(convert("72F to c"), Some((22.2222, "°C")));
+        assert_eq!(convert("-40 °c to f"), Some((-40.0, "°F")));
+        assert_eq!(convert("2*3 ft to in"), Some((72.0, "in")));
+        assert_eq!(convert("1.5 GB to mb"), Some((1536.0, "MB")));
+        assert_eq!(convert("1,000 g to kg"), Some((1.0, "kg")));
+        assert_eq!(convert("10 km in kg"), None, "different kinds");
+        assert_eq!(convert("made in m"), None);
+        assert_eq!(convert("how to c"), None);
     }
 }

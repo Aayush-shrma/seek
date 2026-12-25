@@ -422,6 +422,8 @@ pub struct Files {
     delta: Mutex<Delta>,
     pub progress: AtomicUsize,
     pub building: AtomicBool,
+    /// Off (Settings → Performance): nothing is indexed, watched or kept in RAM.
+    on: AtomicBool,
     cache: PathBuf,
     roots: Vec<PathBuf>,
     watchers: Mutex<Vec<notify::RecommendedWatcher>>,
@@ -434,21 +436,36 @@ pub struct FileHit {
 }
 
 impl Files {
-    pub fn new(cache: PathBuf) -> Arc<Files> {
-        let ix = Index::load(&cache).unwrap_or_default();
+    pub fn new(cache: PathBuf, on: bool) -> Arc<Files> {
+        let ix = if on { Index::load(&cache).unwrap_or_default() } else { Index::default() };
         Arc::new(Files {
             ix: RwLock::new(Arc::new(ix)),
             delta: Default::default(),
             progress: AtomicUsize::new(0),
             building: AtomicBool::new(false),
+            on: AtomicBool::new(on),
             cache,
             roots: default_roots(),
             watchers: Default::default(),
         })
     }
 
+    pub fn set_on(self: &Arc<Self>, on: bool) {
+        if self.on.swap(on, Relaxed) == on {
+            return;
+        }
+        if on {
+            self.rebuild();
+            self.watch();
+        } else {
+            self.watchers.lock().unwrap().clear();
+            *self.delta.lock().unwrap() = Default::default();
+            *self.ix.write().unwrap() = Default::default();
+        }
+    }
+
     pub fn rebuild(self: &Arc<Self>) {
-        if self.building.swap(true, Relaxed) {
+        if !self.on.load(Relaxed) || self.building.swap(true, Relaxed) {
             return;
         }
         let me = self.clone();
@@ -459,7 +476,12 @@ impl Files {
             let ix = build(&me.roots, &me.progress, Some(&old));
             drop(old);
             let _ = ix.save(&me.cache);
-            *me.ix.write().unwrap() = Arc::new(ix);
+            {
+                let mut now = me.ix.write().unwrap();
+                if me.on.load(Relaxed) { // could have been switched off during the scan
+                    *now = Arc::new(ix);
+                }
+            }
             let mut d = me.delta.lock().unwrap();
             d.added.retain(|_, (t, _)| *t >= started);
             d.removed.retain(|_, t| *t >= started);
@@ -469,6 +491,9 @@ impl Files {
     }
 
     pub fn watch(self: &Arc<Self>) {
+        if !self.on.load(Relaxed) {
+            return;
+        }
         // inotify can't watch all of `/` cheaply, so on Linux only home is live; the rest refreshes on rescan.
         let roots = if cfg!(windows) { self.roots.clone() } else { dirs::home_dir().into_iter().collect() };
         for root in roots {
@@ -512,7 +537,7 @@ impl Files {
 
     pub fn search(&self, q: &str, limit: usize) -> Vec<FileHit> {
         let terms = lower_terms(q);
-        if terms.is_empty() {
+        if terms.is_empty() || !self.on.load(Relaxed) {
             return vec![];
         }
         let q = Query::new(&terms);
@@ -641,7 +666,7 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn many_recent_changes_stay_fast() {
-    let f = Files { ix: Default::default(), delta: Default::default(), progress: AtomicUsize::new(0), building: AtomicBool::new(false), cache: PathBuf::new(), roots: vec![], watchers: Default::default() };
+    let f = Files { ix: Default::default(), delta: Default::default(), progress: AtomicUsize::new(0), building: AtomicBool::new(false), on: AtomicBool::new(true), cache: PathBuf::new(), roots: vec![], watchers: Default::default() };
     let dir = std::env::temp_dir().join("seek-none");
     f.delta.lock().unwrap().added.extend((0..MAX_DELTA).map(|i| (dir.join(format!("test{i}.txt")), (Instant::now(), 3))));
     let t = Instant::now();

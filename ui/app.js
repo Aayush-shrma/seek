@@ -1,11 +1,12 @@
-const { invoke, convertFileSrc } = window.__TAURI__.core;
+const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
 const input = document.getElementById('q');
 const list = document.getElementById('list');
 const glider = document.getElementById('glider');
 const statusEl = document.getElementById('status');
-const hintsEl = document.getElementById('hints');
+const doBtn = document.getElementById('do');
+const moreBtn = document.getElementById('more');
 const ghost = document.getElementById('ghost');
 const foot = document.getElementById('foot');
 const box = document.getElementById('box');
@@ -15,7 +16,9 @@ let sel = 0;
 let menu = null;     // { item, acts, sel } while the actions menu is open
 let armed = null;    // row waiting for a second Enter to confirm
 let seq = Date.now(); // not 0: the backend skips anything older than the newest it has seen, also after a page reload
-let info = { os: 'windows' };
+let info = { os: 'windows', icons: true };
+let prompt = null;   // the Wi-Fi network whose password is being typed
+let busy = '';       // "Connecting to…" while Windows works on it
 let error = '';
 let lastMouse = [0, 0];
 
@@ -41,7 +44,15 @@ const P = {
   copy: '<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h2"/>',
   open: '<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
   trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
+  gone: '<path d="M4 7h16M6 7l1 13h10l1-13M9 7V4h6v3M10 11.5l4 5M14 11.5l-4 5"/>',
   props: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+  clip: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V3h6v1M9 10h6M9 14h6"/>',
+  text: '<path d="M4 6h16M4 10h16M4 14h10M4 18h7"/>',
+  emoji: '<circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0M9 9.5h.01M15 9.5h.01"/>',
+  wifi: '<path d="M2.5 9.5a14 14 0 0 1 19 0M6 13.2a9 9 0 0 1 12 0M9.4 16.8a4 4 0 0 1 5.2 0M12 20h.01"/>',
+  nowifi: '<path d="M3 3l18 18M8.5 11.4A9 9 0 0 0 6 13.2M2.5 9.5a14 14 0 0 1 4-2.5M11 5.8a14 14 0 0 1 10.5 3.7M15 11.5a9 9 0 0 1 3 1.7M9.4 16.8a4 4 0 0 1 5.2 0M12 20h.01"/>',
+  key: '<circle cx="8" cy="15" r="4.5"/><path d="m11.2 11.8 8.3-8.3M16 7l3 3"/>',
+  hide: '<path d="M3 3l18 18M10.5 5.2A10 10 0 0 1 21 12a13 13 0 0 1-2.2 3.2M6.5 6.8A13 13 0 0 0 3 12a10 10 0 0 0 13.5 5.3"/>',
   pin: '<path d="M9 4h6l-1 6 4 4H6l4-4z"/><path d="M12 14v7"/>',
 };
 const svg = (k) => `<svg viewBox="0 0 24 24">${P[k] || P.file}</svg>`;
@@ -54,16 +65,24 @@ const EXT = {
   exe: /\.(exe|msi|bat|cmd|lnk|appimage|sh|deb|rpm)$/i,
   pdf: /\.pdf$/i,
 };
-const THUMB = /\.(png|jpe?g|gif|bmp|webp|ico|svg|avif)$/i;
-
 const iconUrl = (p) => (info.os === 'windows' ? 'http://icon.localhost/' : 'icon://localhost/') + encodeURIComponent(p);
 // real shell icon; on failure swap in the glyph
-const realIcon = (p, glyph, cls = '') =>
+const realIcon = (p, glyph, cls = '') => !info.icons ? svg(glyph) :
   `<img class="${cls}" src="${p}" draggable="false" onerror="this.outerHTML=this.dataset.g" data-g="${svg(glyph).replace(/"/g, '&quot;')}">`;
 
 function glyphFor(p) {
   for (const [k, re] of Object.entries(EXT)) if (re.test(p)) return k;
   return 'file';
+}
+
+const COMMANDS = { '/img ': 'image', '/pdf ': 'pdf', '/clip ': 'clip', '/emoji ': 'emoji', '/wifi ': 'wifi', '> ': 'shell', 'g ': 'web' };
+const SYS = { 'wifi-on': 'wifi', 'wifi-off': 'nowifi', 'wifi-settings': 'props', 'location-settings': 'props', settings: 'props', ossettings: 'props' };
+// bars by signal strength, a lock if it needs a password
+function wifiIcon(state) {
+  const bars = parseInt(state) || 0;
+  const arc = ['M9.4 16.8a4 4 0 0 1 5.2 0', 'M6 13.2a9 9 0 0 1 12 0', 'M2.5 9.5a14 14 0 0 1 19 0'];
+  const on = state.includes(' on') ? ' class="on"' : '';
+  return `<svg viewBox="0 0 24 24"${on}><path d="M12 20h.01"/>${arc.map((d, i) => `<path d="${d}"${bars > i + 1 ? '' : ' opacity=".25"'}/>`).join('')}</svg>${state.includes('secure') ? '<svg class="lock" viewBox="0 0 12 12"><rect x="2" y="5" width="8" height="6" rx="1.5"/><path d="M4 5V3.6a2 2 0 0 1 4 0V5"/></svg>' : ''}`;
 }
 
 function iconFor(it) {
@@ -72,21 +91,25 @@ function iconFor(it) {
     case 'app': return realIcon(iconUrl(p), 'app');
     case 'dir': return realIcon(iconUrl(p), 'folder');
     case 'calc': return '<span class="calc">=</span>';
-    case 'web': return svg('web');
-    case 'url': return svg('link');
+    case 'web': return SeekLogos.of(it.icon || p) || svg('web');
+    case 'url': return SeekLogos.of(p) || svg('link');
+    case 'wifi': return wifiIcon(it.icon || '');
     case 'shell': return svg('shell');
-    case 'sys': return svg('power');
-    case 'hint': return svg('slash');
+    case 'sys': return svg(SYS[p] || 'power');
+    case 'hint': return SeekLogos.of(it.icon) || svg(COMMANDS[p] || 'slash');
     case 'info': return svg('info');
+    case 'clip': return svg('clip');
+    case 'snip': return svg('text');
+    case 'emoji': return `<span class="emo">${esc(p)}</span>`;
   }
-  if (THUMB.test(p)) return realIcon(convertFileSrc(p), 'image', 'thumb');
+  if (EXT.image.test(p)) return realIcon(iconUrl(p) + '?preview', 'image', 'thumb');
   return realIcon(iconUrl(p), glyphFor(p));
 }
 
 // ---------- text helpers ----------
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 function highlight(title) {
-  const terms = input.value.replace(/^\/(img|pdf)\b/, '').toLowerCase().split(/\s+/).filter((t) => t.length > 0);
+  const terms = input.value.replace(/^\/(img|pdf|clip|emoji|wifi)\b/i, '').toLowerCase().split(/\s+/).filter((t) => t.length > 0);
   let out = '', i = 0;
   const low = title.toLowerCase();
   while (i < title.length) {
@@ -99,20 +122,49 @@ function highlight(title) {
 const snippet = (s) => esc(s).replace(/«/g, '<mark>').replace(/»/g, '</mark>');
 
 // ---------- actions menu ----------
+const PASTES = ['clip', 'emoji', 'snip'];
+const FILES = ['app', 'file', 'dir', 'img', 'pdf'];
+// what Enter does to a result, for the footer
+function verb(it) {
+  if (PASTES.includes(it.kind)) return info.os === 'windows' ? 'Paste' : 'Copy';
+  if (it.kind === 'wifi') return joinable(it) ? 'Connect' : 'Options';
+  return { calc: 'Copy', shell: 'Run', sys: 'Run', hint: 'Choose', web: 'Search', info: '' }[it.kind] ?? 'Open';
+}
+const joinable = (it) => it.group === 'In range' || it.group === 'Other';
+const isSaved = (it) => it.icon.includes('saved') || it.group === 'Connected';
 function actionsFor(it) {
   const win = info.os === 'windows';
   const p = it.path || '';
   const A = [];
   const add = (id, title, sub, key, icon, confirm = false) => A.push({ id, title, sub, key, icon, confirm });
-  if (!['app', 'file', 'dir', 'img', 'pdf'].includes(it.kind)) {
+  if (PASTES.includes(it.kind)) {
+    if (win) add('open', 'Paste', 'Into the app you came from', 'Enter', 'clip');
+    add('copy', 'Copy', 'Copy it without pasting', null, 'copy');
+    if (it.kind === 'clip') add('forget', 'Remove from history', '', null, 'trash');
+    return A;
+  }
+  if (it.kind === 'wifi') {
+    if (joinable(it)) add('open', 'Connect', '', 'Enter', 'wifi');
+    if (it.group === 'Connected') add('disconnect', 'Disconnect', '', 'Enter', 'nowifi');
+    if (isSaved(it) && it.icon.includes('secure')) add('password', 'Copy password', 'Kept out of clipboard history', null, 'key');
+    add('copy', 'Copy name', '', null, 'copy');
+    if (isSaved(it)) add('forget', 'Forget network', 'You need the password to join it again', null, 'trash', true);
+    return A;
+  }
+  const unsuggest = () => it.group === 'Suggestions' && add('unsuggest', "Don't suggest this", 'It can come back if you keep using it', null, 'hide');
+  if (!FILES.includes(it.kind)) {
     add('open', it.title, it.sub, 'Enter', 'open', it.confirm);
     if (p) add('copy', 'Copy', p, null, 'copy');
+    unsuggest();
     return A;
   }
   const storeApp = p.startsWith('shell:');
   const runnable = it.kind === 'app' || /\.(exe|lnk|bat|cmd|msi|ps1|appref-ms)$/i.test(p);
   // same order as Flow Launcher's context menu
   add('open', 'Open', p, 'Enter', 'open');
+  if (it.pinned) add('unpin', 'Unpin', 'Take it off the list Seek opens with', 'Ctrl+P', 'pin');
+  else add('pin', 'Pin', 'Keep it on the list Seek opens with', 'Ctrl+P', 'pin');
+  unsuggest();
   if (!storeApp) add('terminal', win ? 'Open PowerShell here' : 'Open terminal here', 'Open a terminal in this folder', null, 'shell');
   if (!storeApp) add('folder', 'Open containing folder', 'Open the location that contains this item', 'Ctrl+Enter', 'folder');
   if (!storeApp && it.kind !== 'app') add('quick', win ? 'Add to Quick Access' : 'Add to bookmarks', 'Pin it in the file manager sidebar', null, 'pin');
@@ -121,7 +173,12 @@ function actionsFor(it) {
   if (!storeApp && it.kind !== 'dir' && (win ? runnable : !/\.[^/]*$/.test(p))) add('admin', win ? 'Run as administrator' : 'Run as root (pkexec)', 'Elevated', 'Ctrl+Shift+Enter', 'shield');
   if (win && !storeApp && it.kind !== 'dir' && it.kind !== 'app') add('openwith', 'Open with…', 'Pick which app opens it', null, 'open');
   if (win && !storeApp) add('props', 'Properties', 'Windows file properties', null, 'props');
-  if (!storeApp && it.kind !== 'app') add('trash', win ? 'Move to Recycle Bin' : 'Move to Trash', 'You can restore it from there', null, 'trash', true);
+  if (it.kind === 'app') {
+    if (win) add('uninstall', 'Uninstall', 'Remove this app from your PC', null, 'trash', true);
+  } else {
+    add('trash', win ? 'Move to Recycle Bin' : 'Move to Trash', 'You can restore it from there', 'Del', 'trash', true);
+    add('delete', 'Delete permanently', "This can't be undone", 'Shift+Del', 'gone', true);
+  }
   return A;
 }
 
@@ -160,10 +217,10 @@ function fillRow(el, r, i) {
     ic = svg(r.icon); title = esc(r.title); sub = esc(r.sub);
   } else {
     ic = iconFor(r);
-    title = ['file', 'dir', 'app', 'img', 'pdf'].includes(r.kind) ? highlight(r.title) : esc(r.title);
+    title = [...FILES, 'clip', 'emoji', 'wifi'].includes(r.kind) ? highlight(r.title) : esc(r.title);
     sub = r.kind === 'img' || r.kind === 'pdf' ? snippet(r.sub) : esc(r.sub);
   }
-  if (armed === r) { sub = 'Press Enter again to confirm'; warn = true; }
+  if (armed === r) { sub = esc(r.ask || 'Press Enter again to confirm'); warn = true; }
   if (p.ic !== ic) { p.ic = ic; icEl.innerHTML = ic; }
   if (p.t !== title) { p.t = title; tEl.innerHTML = title; }
   const sKey = sub + (warn ? '\1' : '');
@@ -172,11 +229,22 @@ function fillRow(el, r, i) {
   if (p.b !== badge) { p.b = badge; kEl.textContent = badge; kEl.hidden = !badge; }
 }
 
+const heads = {};      // group name → heading element
+function headFor(name) {
+  if (!heads[name]) {
+    heads[name] = document.createElement('div');
+    heads[name].className = 'head';
+    heads[name].textContent = name;
+  }
+  return heads[name];
+}
+
 function render() {
   const rs = rows();
   const old = rowByKey;
   const next = new Map();
   const els = [];
+  const flow = [];    // rows plus the headings between them
   const seen = new Map();
   let fresh = 0;
   const animate = domRows.length === 0 || wasMenu !== !!menu;
@@ -198,10 +266,12 @@ function render() {
     }
     next.set(k, el);
     els.push(el);
+    if (!menu && r.group && r.group !== rs[i - 1]?.group) flow.push(headFor(r.group));
+    flow.push(el);
   });
   // keyed reorder without detaching rows that stayed put
   let ref = glider.nextSibling;
-  for (const el of els) {
+  for (const el of flow) {
     if (el === ref) ref = ref.nextSibling;
     else list.insertBefore(el, ref);
   }
@@ -212,7 +282,6 @@ function render() {
   if (!rs.length) list.scrollTop = 0;
   box.classList.toggle('has-rows', rs.length > 0);
   renderGhost();
-  renderFoot();
   paintSel(!(rs.length && (fresh === rs.length || animate)));
   if (animate) scrollToSel();
   fit();
@@ -236,26 +305,35 @@ function paintSel(live = true) {
     el.setAttribute('aria-selected', on);
   });
   placeGlider(live);
+  renderFoot();
 }
 
 // only for the keyboard and the actions menu: hovering a half-visible row must not move the list under the mouse
 function scrollToSel() {
-  domRows[cur()]?.scrollIntoView({ block: 'nearest' });
+  if (cur() === 0) list.scrollTop = 0; // with the heading above it
+  else domRows[cur()]?.scrollIntoView({ block: 'nearest' });
 }
 
-// footer only appears when there is something to say
+// what Enter and Ctrl+K do right now, or what went wrong
 function renderFoot() {
-  const msg = error || info.hotkeyError || '';
-  statusEl.className = msg ? 'err' : '';
+  const bad = !busy && (error || info.hotkeyError) || '';
+  const msg = bad || busy || (prompt ? `Password for ${prompt.title}` : '');
+  statusEl.className = bad ? 'err' : '';
   statusEl.textContent = msg || (menu ? `Actions for ${menu.item.title}` : '');
-  hintsEl.textContent = menu ? '↵ run · ← back' : '';
-  foot.hidden = !(msg || menu);
+  const it = items[sel];
+  const v = busy ? '' : prompt ? 'Join' : menu ? 'Run' : it ? verb(it) : '';
+  doBtn.hidden = !v;
+  if (doBtn._v !== v) { doBtn._v = v; doBtn.innerHTML = `${v} <kbd>↵</kbd>`; }
+  moreBtn.hidden = !!busy || (!menu && !prompt && !canMenu(it));
+  const more = prompt ? (input.type === 'password' ? 'Show password' : 'Hide password') : menu ? 'Back <kbd>Esc</kbd>' : 'Actions <kbd>Ctrl</kbd><kbd>K</kbd>';
+  if (moreBtn._v !== more) { moreBtn._v = more; moreBtn.innerHTML = more; }
+  foot.hidden = !(msg || rows().length);
 }
 
 // inline completion like Flow: "va" → "va|LORANT"
 function completion() {
   const q = input.value, it = items[0];
-  if (menu || !q || !it || !['app', 'file', 'dir'].includes(it.kind)) return '';
+  if (prompt || menu || !q || !it || !['app', 'file', 'dir'].includes(it.kind)) return '';
   return it.title.toLowerCase().startsWith(q.toLowerCase()) ? it.title.slice(q.length) : '';
 }
 function renderGhost() {
@@ -264,7 +342,7 @@ function renderGhost() {
 }
 
 function fit() {
-  requestAnimationFrame(() => invoke('resize', { h: document.getElementById('box').getBoundingClientRect().height }));
+  requestAnimationFrame(() => invoke('resize', { h: box.offsetHeight }));
 }
 
 // ---------- behaviour ----------
@@ -283,7 +361,7 @@ async function run() {
     sel = Math.max(0, keep ? found.findIndex((i) => i.path === keep) : 0);
     render();
   };
-  const withFiles = q.trim() && !/^(\/|>|g )/.test(q.trimStart());
+  const withFiles = q.trim() && !/^(\/|>|g )/i.test(q.trimStart());
   // both at once: apps/calc/commands answer instantly, file hits a few ms later
   const fullP = withFiles ? ask(true) : null;
   const fast = await ask(false);
@@ -303,10 +381,61 @@ async function run() {
   show(late);
 }
 
-async function act(item, action) {
-  error = '';
-  try { await invoke('act', { item, action, q: input.value }); armed = null; }
-  catch (e) { error = String(e); renderFoot(); }
+async function act(item, action, q = input.value) {
+  if (busy) return;
+  error = ''; armed = null;
+  const wifi = action !== 'password' && action !== 'copy' && (item.kind === 'wifi' || item.path === 'wifi-on' || item.path === 'wifi-off');
+  if (wifi) {
+    busy = { open: item.kind === 'wifi' ? `Connecting to ${item.title}…` : 'One moment…', join: `Connecting to ${item.title}…`, disconnect: 'Disconnecting…', forget: 'Forgetting…' }[action];
+    menu = null;
+    render();
+  }
+  let failed = '';
+  if (action === 'uninstall') { busy = `Uninstalling ${item.title}…`; renderFoot(); }
+  try { await invoke('act', { item, action, q }); }
+  catch (e) { failed = String(e); }
+  busy = '';
+  if (wifi && !failed) endPrompt();
+  // these leave the bar open and change the list
+  if (wifi && !prompt) await refresh();
+  else if (!failed && (action === 'trash' || action === 'delete')) { // the file index hears about it a moment later
+    items = items.filter((i) => i.path !== item.path);
+    sel = Math.min(sel, Math.max(0, items.length - 1)); menu = null;
+    render();
+  }
+  else if (!failed && ['pin', 'unpin', 'forget', 'unsuggest'].includes(action)) await run();
+  error = failed;
+  renderFoot(); fit();
+}
+
+// ask the same question again without moving the selection
+async function refresh() {
+  const my = ++seq;
+  const found = await invoke('search', { q: input.value, files: false, seq: my }).catch(() => null);
+  if (!found || my !== seq || menu || prompt || armed) return;
+  const at = found.findIndex((i) => i.path === items[sel]?.path);
+  items = found; sel = Math.max(0, at);
+  render();
+}
+// networks come and go, and a scan takes a few seconds to fill the list
+setInterval(() => { if (/^\s*\/wifi\b/i.test(input.value) && !menu && !prompt && !busy && !armed && document.hasFocus()) refresh(); }, 2500);
+
+// the search box becomes the password box
+function askPassword(it) {
+  ++seq; // drop answers still on their way
+  prompt = { ...it, back: input.value };
+  input.value = ''; input.type = 'password'; input.placeholder = `Password for ${it.title}`;
+  items = []; menu = null; error = '';
+  render();
+}
+function endPrompt() {
+  if (!prompt) return false;
+  input.value = prompt.back; input.type = 'text'; input.placeholder = PLACEHOLDER;
+  prompt = null;
+  return true;
+}
+function join() {
+  if (input.value) act(prompt, 'join');
 }
 
 function activate(i, e = {}) {
@@ -314,16 +443,21 @@ function activate(i, e = {}) {
   if (!it || it.kind === 'info') return;
   sel = i;
   if (it.kind === 'hint') { input.value = it.path; input.focus(); return run(); }
-  if (e.ctrlKey && e.shiftKey) return act(it, 'admin');
-  if (e.ctrlKey) return act(it, 'folder');
+  if (e.ctrlKey && FILES.includes(it.kind)) return act(it, e.shiftKey ? 'admin' : 'folder');
   if (e.shiftKey) return openMenu();
+  if (it.kind === 'wifi') {
+    if (!joinable(it)) return openMenu();
+    if (it.icon.includes('secure') && !it.icon.includes('saved')) return askPassword(it);
+  }
   if (it.confirm && armed !== it) { armed = it; return render(); }
   act(it, 'open');
 }
 
+const canMenu = (it) => !!it && it.kind !== 'info' && it.kind !== 'hint';
+function closeMenu() { menu = null; armed = null; render(); }
 function openMenu() {
   const it = items[sel];
-  if (!it || it.kind === 'info' || it.kind === 'hint') return;
+  if (!canMenu(it)) return;
   menu = { item: it, acts: actionsFor(it), sel: 0 };
   armed = null;
   render();
@@ -333,7 +467,17 @@ function doAct(i) {
   const a = menu?.acts[i];
   if (!a) return;
   menu.sel = i;
-  if (a.confirm && armed !== a) { armed = a; return render(); }
+  if (a.confirm && armed !== a) {
+    armed = a;
+    if (a.id !== 'uninstall') return render();
+    const m = menu; // say which program it is: an app can be part of a bigger one
+    return invoke('uninstall_name', { item: m.item }).catch(() => null).then((name) => {
+      a.ask = name ? `Uninstalls ${name}. Press Enter again` : "Press Enter again to find it in Windows' list of apps";
+      if (menu === m && armed === a) render();
+    });
+  }
+  if (a.id === 'uninstall' && !a.ask) return; // still looking it up
+  if (menu.item.kind === 'wifi' && a.id === 'open') { const it = menu.item; menu = null; sel = Math.max(0, items.indexOf(it)); return activate(sel); }
   act(menu.item, a.id);
 }
 
@@ -346,13 +490,19 @@ function move(d) {
   scrollToSel();
 }
 
-input.addEventListener('input', run);
+const PLACEHOLDER = input.placeholder;
+input.addEventListener('input', () => { if (prompt) { error = ''; renderFoot(); } else run(); });
 
 document.addEventListener('keydown', (e) => {
   const k = e.key;
+  if (prompt) { // typing a password: only these two mean something else
+    if (k === 'Enter') { e.preventDefault(); join(); }
+    if (k === 'Escape' && !busy) { e.preventDefault(); endPrompt(); run(); }
+    return;
+  }
   if (k === 'Escape') {
     e.preventDefault();
-    if (menu) { menu = null; armed = null; render(); }
+    if (menu) closeMenu();
     else if (input.value) { input.value = ''; run(); }
     else invoke('hide');
   } else if (k === 'ArrowDown') { e.preventDefault(); move(1); }
@@ -377,40 +527,93 @@ document.addEventListener('keydown', (e) => {
     if (menu) doAct(menu.sel);
     else if (e.shiftKey && !e.ctrlKey) openMenu();
     else activate(sel, e);
+  } else if (k === 'Delete' && (menu || input.selectionStart === input.value.length)) { // at the end of the text it has nothing to delete there
+    const id = e.shiftKey ? 'delete' : 'trash';
+    if (!menu) openMenu();
+    const i = menu ? menu.acts.findIndex((a) => a.id === id) : -1;
+    if (i >= 0) { e.preventDefault(); if (armed !== menu.acts[i]) doAct(i); scrollToSel(); }
   } else if (k === 'ArrowRight' && !menu && items.length && input.selectionStart === input.value.length) {
     e.preventDefault(); openMenu();
   } else if (k === 'ArrowLeft' && menu) {
-    e.preventDefault(); menu = null; armed = null; render();
+    e.preventDefault(); closeMenu();
+  } else if (e.ctrlKey && k.toLowerCase() === 'k') {
+    e.preventDefault(); if (menu) closeMenu(); else openMenu();
+  } else if (e.ctrlKey && k.toLowerCase() === 'p') {
+    e.preventDefault(); // never the print dialog
+    const it = menu ? menu.item : items[sel];
+    if (FILES.includes(it?.kind)) act(it, it.pinned ? 'unpin' : 'pin');
   } else if ((e.ctrlKey || e.metaKey) && k.toLowerCase() === 'c' && input.selectionStart === input.selectionEnd) {
     const it = menu ? menu.item : items[sel];
-    if (it?.path) { e.preventDefault(); act(it, it.kind === 'calc' ? 'copy' : 'copy_path'); }
+    if (it?.path) { e.preventDefault(); act(it, FILES.includes(it.kind) ? 'copy_path' : 'copy'); }
   }
 });
 
-// every summon starts empty (cleared on hide too, so the old query never flashes)
+// ---------- drag and drop ----------
+// out: a result becomes a real file (or text) for whatever window it is dropped on
+const DRAGS = [...FILES, 'clip', 'emoji', 'snip', 'calc', 'web', 'url'];
+let press = null, dragging = false;
+list.addEventListener('mousedown', (e) => {
+  const row = e.target.closest('.row');
+  const it = e.button === 0 && !menu && row ? items[row._i] : null;
+  press = it && DRAGS.includes(it.kind) ? { it, x: e.screenX, y: e.screenY } : null;
+});
+window.addEventListener('mouseup', () => { press = null; });
+window.addEventListener('mousemove', async (e) => {
+  if (!press || dragging || !(e.buttons & 1) || Math.hypot(e.screenX - press.x, e.screenY - press.y) < 6) return;
+  const { it } = press;
+  press = null; dragging = true;
+  try { await invoke('drag', { item: it }); }
+  catch (err) { error = String(err); renderFoot(); }
+  dragging = false;
+});
+// a drag that ends back on its row must not count as a click
+list.addEventListener('click', (e) => { if (dragging) { e.stopPropagation(); e.preventDefault(); } }, true);
+
+// in: files dropped on the bar become results, one file straight with its actions
+window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(async ({ payload: d }) => {
+  box.classList.toggle('drop', !dragging && !prompt && (d.type === 'enter' || d.type === 'over'));
+  if (d.type !== 'drop' || dragging || prompt || busy || !d.paths.length) return;
+  const found = await invoke('dropped', { paths: d.paths });
+  ++seq; // drop answers still on their way
+  input.value = ''; items = found; sel = 0; menu = null; armed = null; error = '';
+  if (found.length === 1) openMenu(); else render();
+});
+
+// clicks in the footer; mousedown is stopped so the search box keeps the focus
+foot.addEventListener('mousedown', (e) => e.preventDefault());
+doBtn.addEventListener('click', () => (prompt ? join() : menu ? doAct(menu.sel) : activate(sel)));
+moreBtn.addEventListener('click', () => {
+  if (prompt) { input.type = input.type === 'password' ? 'text' : 'password'; renderFoot(); }
+  else if (menu) closeMenu();
+  else openMenu();
+});
+
+// every summon starts with pins and suggestions (loaded on hide too, so the old query never flashes)
 function reset() {
-  seq++;
+  endPrompt();
   input.value = '';
-  items = []; sel = 0; menu = null; armed = null; error = '';
-  render();
+  menu = null; armed = null;
+  return run();
 }
 window.addEventListener('blur', reset);
 
 listen('shown', async () => {
-  reset();
+  const ready = reset();
   box.classList.remove('enter');
   void box.offsetWidth; // restart the open animation
   box.classList.add('enter');
   input.focus();
+  await ready;
+  const had = info.icons;
   info = await invoke('info').catch(() => info);
-  renderFoot();
+  if (info.icons !== had) render(); else renderFoot();
 });
 
 // theme, shape and size from Settings, live
 let look = null;
-const paint = (l) => { look = l; SeekThemes.apply(l, invoke); };
+const paint = (l) => { look = l; SeekThemes.apply(l, invoke); fit(); };
 invoke('look_get').then(paint).catch(() => {});
 listen('look', (e) => paint(e.payload));
 SeekThemes.follow(() => look, invoke);
 
-invoke('info').then((i) => { info = i; document.documentElement.classList.add(i.os); render(); });
+invoke('info').then((i) => { info = i; document.documentElement.classList.add(i.os); reset(); });

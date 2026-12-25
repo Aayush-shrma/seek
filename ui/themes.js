@@ -13,7 +13,8 @@ window.SeekThemes = (() => {
     paper:    { name: 'Paper',    bg: '#f6f1e7', text: '#2b2620', dim: '#776c5e', accent: '#b5651d', light: true },
     sky:      { name: 'Sky',      bg: '#eef5fd', text: '#14212e', dim: '#55697d', accent: '#1a73e8', light: true },
   };
-  const SHAPES = { round: 6, soft: 12, small: 3, square: 0 };
+  // corner radius of: the bar, its rows (= bar - the 6px around them), buttons, cards, small things
+  const SHAPES = { round: [26, 20, 12, 18, 8], soft: [16, 11, 9, 13, 6], small: [7, 4, 4, 6, 3], square: [0, 0, 0, 0, 0] };
 
   const rgba = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; };
   const mix = (a, b, t) => { // #rrggbb blend
@@ -32,13 +33,14 @@ window.SeekThemes = (() => {
   function vars(look) {
     const t = resolve(look), ink = t.light ? '#000000' : '#ffffff';
     const accent = /^#[0-9a-f]{6}$/i.test(look.accent || '') ? look.accent : t.accent;
-    const r = SHAPES[look.shape] ?? 6;
+    const [box, row, r, card, small] = (SHAPES[look.shape] || SHAPES.round).map((n) => n + 'px');
     return {
       '--bg': t.bg, '--card': mix(t.bg, ink, t.light ? 0.035 : 0.05), '--text': t.text, '--dim': t.dim, '--ghost': mix(t.dim, t.bg, 0.35),
       '--line': rgba(ink, t.light ? 0.08 : 0.07), '--sel': rgba(ink, t.light ? 0.06 : 0.075), '--hover': rgba(ink, t.light ? 0.035 : 0.045),
       '--kbd': rgba(ink, t.light ? 0.06 : 0.08), '--accent': accent, '--mark': rgba(accent, t.light ? 0.25 : 0.35),
       '--err': t.light ? '#c42b1c' : '#ff8a8a', '--ok': t.light ? '#107c10' : '#6ccb5f',
-      '--r': r + 'px', '--r-small': Math.min(r, 4) + 'px', 'color-scheme': t.light ? 'light' : 'dark',
+      '--box': box, '--row': row, '--r': r, '--card-r': card, '--r-small': small, '--pill': look.shape === 'round' ? '999px' : r,
+      '--edge': mix(t.bg, ink, t.light ? 0.14 : 0.17), 'color-scheme': t.light ? 'light' : 'dark',
     };
   }
 
@@ -47,7 +49,7 @@ window.SeekThemes = (() => {
     const t = resolve(look), v = vars(look), root = document.documentElement.style;
     for (const k in v) root.setProperty(k, v[k]);
     document.documentElement.classList.toggle('still', look.animations === false);
-    if (invoke) invoke('frame_style', { bg: t.bg, border: mix(t.bg, t.light ? '#000000' : '#ffffff', 0.12), light: !!t.light, system: look.theme === 'system', shape: look.shape }).catch(() => {});
+    if (invoke) invoke('frame_style', { bg: t.bg, light: !!t.light, system: look.theme === 'system' }).catch(() => {});
   }
 
   /** Keep "system" in step with Windows' light/dark switch. */

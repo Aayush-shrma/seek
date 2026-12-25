@@ -21,8 +21,8 @@
         "visible": false,
         "center": true,
         "shadow": false,
+        "transparent": true,
         "theme": "Dark",
-        "backgroundColor": "#202020",
         "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-gpu"
       }
     ],
