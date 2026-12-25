@@ -6,7 +6,7 @@
   <style>
     :root {
       --bg: #202020; --card: #2b2b2b; --line: rgba(255,255,255,.07); --hover: rgba(255,255,255,.045); --sel: rgba(255,255,255,.075);
-      --text: #f3f3f3; --dim: #a0a0a0; --ghost: #767676; --accent: #4c9cff; --kbd: rgba(255,255,255,.08); --err: #ff8a8a; --ok: #6ccb5f; --r: 6px;
+      --text: #f3f3f3; --dim: #a0a0a0; --ghost: #767676; --accent: #4c9cff; --kbd: rgba(255,255,255,.08); --err: #ff8a8a; --ok: #6ccb5f; --r: 12px; --card-r: 18px; --pill: 999px; --r-small: 8px;
       color-scheme: dark;
     }
     * { box-sizing: border-box; }
@@ -39,7 +39,7 @@
     h1 { font-size: 34px; font-weight: 600; margin: 0 0 4px; letter-spacing: -.4px; }
     .lead { color: var(--dim); margin: 0 0 22px; }
     h2 { font-size: 14px; font-weight: 600; margin: 24px 4px 10px; }
-    .card { background: var(--card); border-radius: calc(var(--r) + 4px); border: 1px solid var(--line); }
+    .card { background: var(--card); border-radius: var(--card-r); border: 1px solid var(--line); }
     .row { display: flex; align-items: center; gap: 16px; min-height: 62px; padding: 12px 20px; }
     .row + .row { border-top: 1px solid var(--line); }
     .row .text { flex: 1; min-width: 0; }
@@ -48,7 +48,7 @@
     .searching .card { display: none; } .searching .card.match { display: block; } .searching h2 { display: none; }
     .searching .row { display: none; } .searching .row.match { display: flex; }
 
-    button { font: inherit; font-size: 13.5px; color: var(--text); background: var(--sel); border: 1px solid var(--line); border-radius: 999px; padding: 7px 18px; cursor: default; transition: background .12s, filter .12s; white-space: nowrap; }
+    button { font: inherit; font-size: 13.5px; color: var(--text); background: var(--sel); border: 1px solid var(--line); border-radius: var(--pill); padding: 7px 18px; cursor: default; transition: background .12s, filter .12s; white-space: nowrap; }
     button:hover { filter: brightness(1.25); }
     button:active { filter: brightness(.95); }
     button.primary { background: var(--accent); border-color: transparent; color: #fff; }
@@ -64,15 +64,15 @@
     .switch input:checked + span { background: var(--accent); border-color: var(--accent); }
     .switch input:checked + span::after { transform: translateX(21px); background: #fff; }
 
-    .seg { display: inline-flex; background: var(--sel); border-radius: 999px; padding: 3px; gap: 2px; }
+    .seg { display: inline-flex; background: var(--sel); border-radius: var(--pill); padding: 3px; gap: 2px; }
     .seg label { position: relative; }
     .seg input { position: absolute; opacity: 0; inset: 0; margin: 0; }
-    .seg span { display: block; padding: 5px 14px; border-radius: 999px; font-size: 13px; color: var(--dim); transition: background .15s, color .15s; }
+    .seg span { display: block; padding: 5px 14px; border-radius: var(--pill); font-size: 13px; color: var(--dim); transition: background .15s, color .15s; }
     .seg input:checked + span { background: var(--accent); color: #fff; }
 
     .keys { display: flex; gap: 5px; align-items: center; padding: 6px 12px; border-radius: var(--r); min-width: 160px; justify-content: center; }
     .keys.rec { outline: 2px solid var(--accent); }
-    kbd { font: 600 12px "Segoe UI", system-ui, sans-serif; padding: 3px 9px; border-radius: 4px; background: var(--kbd); border-bottom: 2px solid rgba(0,0,0,.3); color: var(--text); }
+    kbd { font: 600 12px "Segoe UI", system-ui, sans-serif; padding: 3px 9px; border-radius: var(--r-small); background: var(--kbd); border-bottom: 2px solid rgba(0,0,0,.3); color: var(--text); }
     .keys .wait { color: var(--dim); font-size: 12.5px; }
 
     .folders { padding: 2px 10px 6px; }
@@ -89,7 +89,7 @@
 
     /* appearance */
     .themes { display: grid; grid-template-columns: repeat(auto-fill, minmax(124px, 1fr)); gap: 10px; padding: 16px 20px 20px; }
-    .theme { border: 2px solid transparent; border-radius: calc(var(--r) + 4px); padding: 0; background: none; text-align: left; overflow: hidden; transition: transform .12s, border-color .12s; }
+    .theme { border: 2px solid transparent; border-radius: var(--card-r); padding: 0; background: none; text-align: left; overflow: hidden; transition: transform .12s, border-color .12s; }
     .theme:hover { transform: translateY(-2px); filter: none; }
     .theme.on { border-color: var(--accent); }
     .theme .sw { height: 62px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
@@ -101,8 +101,9 @@
     .acc.auto { background: conic-gradient(#ff6f91, #ff9a3d, #f2c94c, #5fcf86, #36c5d6, #4c9cff, #a879ff, #ff6f91); }
     input[type=color] { width: 30px; height: 30px; border: 0; padding: 0; background: none; }
 
-    .preview { padding: 26px 20px; display: grid; place-items: center; background: repeating-conic-gradient(var(--card) 0 25%, var(--bg) 0 50%) 0 0 / 18px 18px; border-radius: calc(var(--r) + 4px); }
-    .pv { width: min(100%, 520px); background: var(--pbg); color: var(--ptext); border-radius: var(--pr); box-shadow: 0 12px 40px rgba(0,0,0,.35); overflow: hidden; transition: background .2s, color .2s, border-radius .2s; zoom: var(--pz); }
+    .preview { height: 356px; padding: var(--ptop) 20px 0; display: flex; justify-content: center; align-items: flex-start; overflow: hidden; border-radius: var(--card-r); transition: padding .25s ease;
+      background: radial-gradient(120% 90% at 15% 0, color-mix(in srgb, var(--accent) 45%, transparent), transparent 60%), radial-gradient(90% 90% at 100% 100%, color-mix(in srgb, var(--accent) 28%, transparent), transparent 65%), var(--bg); }
+    .pv { width: min(100%, 460px); background: var(--pbg); color: var(--ptext); border: 1px solid var(--pedge); border-radius: var(--pr); box-shadow: 0 12px 40px rgba(0,0,0,.35); overflow: hidden; transition: background .2s, color .2s, border-radius .2s; zoom: var(--pz); }
     .pv .bar { height: 46px; display: flex; align-items: center; padding: 0 18px; font-size: 16px; border-bottom: 1px solid var(--pline); }
     .pv .bar .c { width: 2px; height: 20px; background: var(--pacc); margin-left: 2px; animation: blink 1s steps(1) infinite; }
     .pv .r { display: flex; align-items: center; gap: 11px; margin: 5px; padding: 8px 12px; border-radius: var(--prow); font-size: 13.5px; position: relative; }
@@ -111,6 +112,39 @@
     .pv .r i { width: 22px; height: 22px; border-radius: 5px; flex: none; }
     .pv .r small { display: block; font-size: 11px; color: var(--pdim); }
     .pv mark { background: var(--pmark); color: inherit; border-radius: 2px; }
+
+    .quick { display: flex; align-items: center; gap: 14px; padding: 11px 20px; width: 100%; background: none; border: 0; border-radius: 0; text-align: left; white-space: normal; }
+    .quick:hover { background: var(--hover); filter: none; }
+    .item + .item { border-top: 1px solid var(--line); }
+    .badge { width: 34px; height: 34px; flex: none; display: grid; place-items: center; }
+    .badge svg { width: 34px; height: 34px; }
+    .badge svg.txt { width: 22px; height: 22px; stroke: var(--dim); fill: none; stroke-width: 1.7; stroke-linecap: round; }
+    .quick .text { flex: 1; min-width: 0; }
+    .quick .text div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .quick .sub { font-size: 12.5px; color: var(--dim); margin-top: 2px; }
+    .edit { display: grid; grid-template-columns: 110px 1fr; gap: 10px 14px; padding: 6px 20px 18px 68px; animation: rise .15s ease both; }
+    .edit label { display: contents; font-size: 13px; color: var(--dim); }
+    .edit label span { padding-top: 8px; }
+    .edit input, .edit textarea { font: inherit; font-size: 13.5px; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: var(--r); padding: 8px 12px; outline: 0; width: 100%; }
+    .edit textarea { resize: vertical; min-height: 62px; }
+    .edit input:focus, .edit textarea:focus { border-color: var(--accent); }
+    .edit .end { grid-column: 2; display: flex; gap: 8px; }
+    #quicks .empty { color: var(--dim); font-size: 13px; padding: 16px 20px; }
+    .sites { display: grid; grid-template-columns: repeat(auto-fill, minmax(158px, 1fr)); gap: 8px; padding: 14px; }
+    .site { display: flex; align-items: center; gap: 11px; padding: 9px 11px; border-radius: var(--r); text-align: left; overflow: hidden; }
+    .site .badge, .site .badge svg { width: 28px; height: 28px; }
+    .site small { display: block; color: var(--dim); font-size: 11.5px; }
+
+    /* performance */
+    .modes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .mode { display: flex; flex-direction: column; align-items: flex-start; padding: 16px 18px; border-radius: var(--card-r); background: var(--card); border: 2px solid var(--line); text-align: left; white-space: normal; }
+    .mode:hover { filter: none; border-color: var(--dim); }
+    .mode.on { border-color: var(--accent); }
+    .mode b { display: block; font-size: 16px; margin: 8px 0 4px; }
+    .mode small { font-size: 12.5px; color: var(--dim); line-height: 1.45; display: block; }
+    .mode .lv { display: flex; gap: 3px; align-items: flex-end; height: 16px; }
+    .mode .lv i { width: 5px; border-radius: 2px; background: var(--dim); opacity: .3; }
+    .mode .lv i.f { background: var(--accent); opacity: 1; }
 
     .notes { margin: 0 20px 16px; padding: 12px 14px; border-radius: var(--r); background: var(--sel); font-size: 12.5px; color: var(--dim); white-space: pre-wrap; max-height: 180px; overflow: auto; user-select: text; }
 
@@ -135,6 +169,8 @@
     <label class="find"><svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5 21 21"/></svg><input id="find" placeholder="Find a setting" spellcheck="false" aria-label="Find a setting" /></label>
     <div class="tab" data-p="general"><svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h.01M11 10h.01M15 10h.01M8 14h8"/></svg>General</div>
     <div class="tab" data-p="look"><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.6-.9 1.2-1.8-.5-1.1.2-2.2 1.4-2.2H17a4 4 0 0 0 4-4c0-5.5-4-10-9-10z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7.5" r="1"/></svg>Appearance</div>
+    <div class="tab" data-p="perf"><svg viewBox="0 0 24 24"><path d="M4.5 18a9 9 0 1 1 15 0M12 14l4-5"/><circle cx="12" cy="14" r="1.3"/></svg>Performance</div>
+    <div class="tab" data-p="quick"><svg viewBox="0 0 24 24"><path d="M13 3 5 13h6l-1 8 8-10h-6z"/></svg>Quicklinks</div>
     <div class="tab" data-p="text"><svg viewBox="0 0 24 24"><path d="M4 7V5h16v2M9 19h6M12 5v14"/></svg>Images &amp; PDFs</div>
     <div class="tab" data-p="data"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg>Index &amp; data</div>
     <div class="tab" data-p="about"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/></svg>About<span class="dot" id="updDot" hidden></span></div>
@@ -167,6 +203,15 @@
         <div class="row" data-k="results number count max">
           <div class="text"><div>Results</div><div class="sub">How many results a search returns (5 show at once, scroll for more)</div></div>
           <select id="max" aria-label="Number of results"><option value="20">20</option><option value="40">40</option><option value="80">80</option></select>
+        </div>
+        <div class="row" data-k="home recent pinned favourites favorites suggestions empty habits frequent">
+          <div class="text"><div>Suggestions</div><div class="sub">What you open most, shown before you type. Empty at first: something appears once you've opened it twice. What you pin (Ctrl+P) always shows.</div></div>
+          <label class="switch"><input type="checkbox" data-cfg="home" aria-label="Suggestions" /><span></span></label>
+        </div>
+        <div class="row" data-k="clipboard history copy paste clip privacy">
+          <div class="text"><div>Clipboard history</div><div class="sub">Find copied text with <b>/clip</b>. Kept in memory only and gone when Seek quits; things password managers mark as private are skipped.</div></div>
+          <button id="clearClips">Clear</button>
+          <label class="switch"><input type="checkbox" data-cfg="clipboard" aria-label="Clipboard history" /><span></span></label>
         </div>
       </div>
       <h2>Windows</h2>
@@ -213,8 +258,55 @@
         </div>
         <div class="row" data-k="animations motion effects">
           <div class="text"><div>Animations</div><div class="sub">The bar pops open and results slide in</div></div>
-          <label class="switch"><input type="checkbox" id="anim" aria-label="Animations" /><span></span></label>
+          <label class="switch"><input type="checkbox" data-cfg="animations" aria-label="Animations" /><span></span></label>
         </div>
+      </div>
+    </section>
+
+    <section class="page" id="p-perf">
+      <h1>Performance</h1>
+      <p class="lead">Pick a mode, then switch single features on or off as you like.</p>
+      <div class="modes" id="modes"></div>
+      <h2>Features</h2>
+      <div class="card">
+        <div class="row" data-k="file names search index ram memory">
+          <div class="text"><div>File search</div><div class="sub">Files and folders on every drive. This is most of Seek's memory; without it you still have apps, commands and /img.</div></div>
+          <label class="switch"><input type="checkbox" data-cfg="files" aria-label="File search" /><span></span></label>
+        </div>
+        <div class="row" data-k="images ocr text background">
+          <div class="text"><div>Read text in images</div><div class="sub">For /img. Works in the background when there are new images.</div></div>
+          <label class="switch"><input type="checkbox" data-cfg="ocr_images" aria-label="Read text in images" /><span></span></label>
+        </div>
+        <div class="row" data-k="pdf text background">
+          <div class="text"><div>Read text in PDFs</div><div class="sub">For /pdf. Works in the background when there are new PDFs.</div></div>
+          <label class="switch"><input type="checkbox" data-cfg="index_pdfs" aria-label="Read text in PDFs" /><span></span></label>
+        </div>
+        <div class="row" data-k="clipboard history copy">
+          <div class="text"><div>Clipboard history</div><div class="sub">For /clip. In memory only, gone when Seek quits.</div></div>
+          <label class="switch"><input type="checkbox" data-cfg="clipboard" aria-label="Clipboard history" /><span></span></label>
+        </div>
+        <div class="row" data-k="suggestions habits">
+          <div class="text"><div>Suggestions</div><div class="sub">What you open most, before you type</div></div>
+          <label class="switch"><input type="checkbox" data-cfg="home" aria-label="Suggestions" /><span></span></label>
+        </div>
+        <div class="row" data-k="icons pictures thumbnails">
+          <div class="text"><div>App icons and picture previews</div><div class="sub">Off, results show simple symbols</div></div>
+          <label class="switch"><input type="checkbox" data-cfg="icons" aria-label="App icons and picture previews" /><span></span></label>
+        </div>
+        <div class="row" data-k="animations motion">
+          <div class="text"><div>Animations</div><div class="sub">The bar pops open and results slide in</div></div>
+          <label class="switch"><input type="checkbox" data-cfg="animations" aria-label="Animations" /><span></span></label>
+        </div>
+      </div>
+    </section>
+
+    <section class="page" id="p-quick">
+      <h1>Quicklinks</h1>
+      <p class="lead">Type a keyword, then what you're after: <b>yt cats</b> searches YouTube. Text snippets work too: the keyword pastes them.</p>
+      <div class="card" data-k="quicklinks snippets keyword website link text template" id="quicks"></div>
+      <h2>Add one</h2>
+      <div class="card" data-k="quicklinks snippets keyword website link text template youtube github reddit amazon">
+        <div class="sites" id="sites"></div>
       </div>
     </section>
 
@@ -223,12 +315,12 @@
       <p class="lead">Search the words inside pictures with <b>/img</b> and inside PDFs with <b>/pdf</b>. Everything stays on this PC.</p>
       <div class="card">
         <div class="row" data-k="images ocr screenshots pictures img text">
-          <div class="text"><div>Read text in images</div><div class="sub">Screenshots and pictures become searchable with /img</div></div>
-          <label class="switch"><input type="checkbox" id="ocr" aria-label="Read text in images" /><span></span></label>
+          <div class="text"><div>Read text in images</div><div class="sub">Pictures of any kind become searchable with /img</div></div>
+          <label class="switch"><input type="checkbox" data-cfg="ocr_images" aria-label="Read text in images" /><span></span></label>
         </div>
         <div class="row" data-k="pdf documents text">
           <div class="text"><div>Read text in PDFs</div><div class="sub">Search inside PDFs with /pdf</div></div>
-          <label class="switch"><input type="checkbox" id="pdf" aria-label="Read text in PDFs" /><span></span></label>
+          <label class="switch"><input type="checkbox" data-cfg="index_pdfs" aria-label="Read text in PDFs" /><span></span></label>
         </div>
         <div class="row" data-k="status progress rescan">
           <div class="text status"><span class="pulse" id="pulse"></span><span class="sub" id="contentStatus" style="margin:0"></span></div>
@@ -296,6 +388,7 @@
   <div id="toast" role="status" aria-live="polite"></div>
 
   <script src="themes.js"></script>
+  <script src="logos.js"></script>
   <script>
     const { invoke } = window.__TAURI__.core;
     const { listen } = window.__TAURI__.event;
@@ -310,10 +403,45 @@
       clearTimeout(toastTimer); toastTimer = setTimeout(() => (t.className = ''), 2400);
     }
     async function save(patch, msg = 'Saved') {
-      const next = { ...cfg, ...patch };
-      try { await invoke('settings_save', { cfg: next }); cfg = next; if (msg) toast(msg); return true; }
-      catch (e) { toast(String(e), true); return false; }
+      const before = cfg;
+      cfg = { ...cfg, ...patch }; // now, so a second quick click builds on this one
+      try { await invoke('settings_save', { cfg }); if (msg) toast(msg); return true; }
+      catch (e) { cfg = before; toast(String(e), true); return false; }
     }
+
+    // ---------- feature switches (the same one can be on two pages) and modes ----------
+    const SAID = { clipboard: ['Copied text is remembered from now on', 'Clipboard history is off and cleared'], files: ['Scanning your drives', 'File search is off'] };
+    const flag = (k) => (k === 'animations' ? cfg.look.animations !== false : cfg[k]);
+    const withFlag = (c, k, on) => (k === 'animations' ? { ...c, look: { ...c.look, animations: on } } : { ...c, [k]: on });
+    function paintFlags() {
+      document.querySelectorAll('[data-cfg]').forEach((i) => (i.checked = flag(i.dataset.cfg)));
+      document.querySelectorAll('.mode').forEach((m) => m.classList.toggle('on', m.dataset.m === cfg.mode));
+      SeekThemes.apply(cfg.look, invoke);
+    }
+    document.querySelectorAll('[data-cfg]').forEach((i) => (i.onchange = async () => {
+      const k = i.dataset.cfg;
+      await save(withFlag(cfg, k, i.checked), SAID[k]?.[i.checked ? 0 : 1]);
+      paintFlags();
+    }));
+
+    const ALL = ['files', 'ocr_images', 'index_pdfs', 'clipboard', 'home', 'icons', 'animations'];
+    const MODES = {
+      low: ['Low', 'Apps, files and commands only: switch on what you want below. Gives memory back seconds after it closes.', ['files', 'icons']],
+      normal: ['Normal', 'Every feature. Reads images and PDFs gently, and gives memory back after 30 seconds.', ALL],
+      high: ['High', 'Every feature, always ready in memory. Reads images and PDFs three at a time.', ALL],
+    };
+    Object.entries(MODES).forEach(([id, [name, sub, on]], n) => {
+      const b = document.createElement('button');
+      b.className = 'mode'; b.dataset.m = id;
+      b.innerHTML = `<span class="lv">${[7, 11, 16].map((h, i) => `<i style="height:${h}px" class="${i <= n ? 'f' : ''}"></i>`).join('')}</span><b>${name}</b><small>${sub}</small>`;
+      b.onclick = async () => {
+        const next = ALL.reduce((c, k) => withFlag(c, k, on.includes(k)), { ...cfg, mode: id });
+        const clip = next.clipboard !== cfg.clipboard ? ` · clipboard history is ${next.clipboard ? 'on' : 'off'}` : '';
+        await save(next, `${name} mode${clip}`);
+        paintFlags();
+      };
+      $('modes').appendChild(b);
+    });
 
     // ---------- navigation and search ----------
     function go(p) {
@@ -351,6 +479,7 @@
     const showKeys = (combo) => ($('hk').innerHTML = combo.split('+').map((k) => `<kbd>${k === 'Super' ? (win ? 'Win' : 'Super') : k}</kbd>`).join(''));
     $('web').onchange = (e) => save({ web_search: e.target.value });
     $('max').onchange = (e) => save({ max_results: Number(e.target.value) });
+    $('clearClips').onclick = () => invoke('maintenance', { what: 'clear_clips' }).then(() => toast('Clipboard history cleared'));
     $('autostart').onchange = async (e) => {
       try { await invoke('set_autostart', { on: e.target.checked }); toast(e.target.checked ? 'Seek starts with Windows' : 'Seek won\'t start with Windows'); }
       catch (err) { e.target.checked = !e.target.checked; toast(String(err), true); }
@@ -391,21 +520,22 @@
     // ---------- appearance ----------
     const ACCENTS = ['#4c9cff', '#a879ff', '#ff6f91', '#ff9a3d', '#f2c94c', '#5fcf86', '#36c5d6', '#e8e8e8'];
     const SEGS = {
-      shape: [['round', 'Round'], ['soft', 'Soft'], ['small', 'Subtle'], ['square', 'Square']],
+      shape: [['round', 'Round'], ['soft', 'Soft'], ['small', 'Slight'], ['square', 'Square']],
       size: [['compact', 'Compact'], ['default', 'Default'], ['large', 'Large']],
       position: [['high', 'High'], ['upper', 'Upper'], ['center', 'Center']],
     };
-    const PZOOM = { compact: 0.92, default: 1, large: 1.12 }; // = Look::zoom in main.rs
+    const PZOOM = { compact: 0.88, default: 1, large: 1.2 }; // = Look::zoom in main.rs
     const setLook = (patch) => { const look = { ...cfg.look, ...patch }; SeekThemes.apply(look, invoke); paintLook(look); return save({ look }, ''); };
 
     function paintLook(look) {
       document.querySelectorAll('.theme').forEach((b) => b.classList.toggle('on', b.dataset.t === look.theme));
       document.querySelectorAll('.acc').forEach((b) => b.classList.toggle('on', (b.dataset.c || '') === (look.accent || '')));
       for (const k in SEGS) document.querySelectorAll(`#${k} input`).forEach((i) => (i.checked = i.value === look[k]));
-      $('anim').checked = look.animations !== false;
       const v = SeekThemes.vars(look), pv = $('pv').style;
-      const set = { '--pbg': v['--bg'], '--ptext': v['--text'], '--pdim': v['--dim'], '--pline': v['--line'], '--psel': v['--sel'], '--pacc': v['--accent'], '--pmark': v['--mark'], '--prow': v['--r'], '--pr': ({ square: 0, small: 4, soft: 14, round: 8 })[look.shape] + 'px', '--pz': PZOOM[look.size] || 1 };
+      const set = { '--pbg': v['--bg'], '--ptext': v['--text'], '--pdim': v['--dim'], '--pline': v['--line'], '--psel': v['--sel'], '--pacc': v['--accent'], '--pmark': v['--mark'], '--prow': v['--row'], '--pr': v['--box'], '--pedge': v['--edge'], '--pz': PZOOM[look.size] || 1 };
       for (const k in set) pv.setProperty(k, set[k]);
+      pv.width = ({ compact: 380, large: 560 }[look.size] || 460) + 'px';
+      $('pv').parentElement.style.setProperty('--ptop', ({ high: 14, center: 86 }[look.position] || 46) + 'px');
     }
 
     function buildLook() {
@@ -437,8 +567,91 @@
         $(k).innerHTML = SEGS[k].map(([v, n]) => `<label><input type="radio" name="${k}" value="${v}" /><span>${n}</span></label>`).join('');
         $(k).onchange = (e) => setLook({ [k]: e.target.value });
       }
-      $('anim').onchange = (e) => setLook({ animations: e.target.checked });
       SeekThemes.follow(() => cfg && cfg.look, invoke);
+    }
+
+    // ---------- quicklinks ----------
+    const SITES = [
+      ['yt', 'YouTube', 'https://www.youtube.com/results?search_query={query}'], ['gh', 'GitHub', 'https://github.com/search?q={query}'],
+      ['w', 'Wikipedia', 'https://en.wikipedia.org/w/index.php?search={query}'], ['maps', 'Google Maps', 'https://www.google.com/maps/search/{query}'],
+      ['r', 'Reddit', 'https://www.reddit.com/search/?q={query}'], ['x', 'X', 'https://x.com/search?q={query}'],
+      ['sp', 'Spotify', 'https://open.spotify.com/search/{query}'], ['az', 'Amazon', 'https://www.amazon.com/s?k={query}'],
+      ['gm', 'Gmail', 'https://mail.google.com/mail/u/0/#search/{query}'], ['gd', 'Google Drive', 'https://drive.google.com/drive/search?q={query}'],
+      ['tr', 'Translate', 'https://translate.google.com/?sl=auto&tl=en&text={query}'], ['gpt', 'ChatGPT', 'https://chatgpt.com/?q={query}'],
+      ['cl', 'Claude', 'https://claude.ai/new?q={query}'], ['pp', 'Perplexity', 'https://www.perplexity.ai/search?q={query}'],
+      ['so', 'Stack Overflow', 'https://stackoverflow.com/search?q={query}'], ['mdn', 'MDN', 'https://developer.mozilla.org/en-US/search?q={query}'],
+      ['npm', 'npm', 'https://www.npmjs.com/search?q={query}'], ['rs', 'crates.io', 'https://crates.io/search?q={query}'],
+      ['hf', 'Hugging Face', 'https://huggingface.co/models?search={query}'], ['nf', 'Netflix', 'https://www.netflix.com/search?q={query}'],
+      ['tw', 'Twitch', 'https://www.twitch.tv/search?term={query}'], ['st', 'Steam', 'https://store.steampowered.com/search/?term={query}'],
+      ['imdb', 'IMDb', 'https://www.imdb.com/find/?q={query}'], ['pin', 'Pinterest', 'https://www.pinterest.com/search/pins/?q={query}'],
+      ['li', 'LinkedIn', 'https://www.linkedin.com/search/results/all/?keywords={query}'], ['wa', 'WhatsApp', 'https://web.whatsapp.com/'],
+    ];
+    const badge = (text) => `<span class="badge">${SeekLogos.of(text.trim()) || '<svg class="txt" viewBox="0 0 24 24"><path d="M4 6h16M4 10h16M4 14h10M4 18h7"/></svg>'}</span>`;
+    const isLink = (t) => !!SeekLogos.of(t.trim());
+    let quicks = [];       // as edited; only complete ones are saved
+    let editing = null;
+    async function saveQuicks(msg) {
+      quicks.forEach((k) => (k.key = k.key.trim().toLowerCase().replace(/\s+/g, '')));
+      const done = quicks.filter((k) => k.key && k.text.trim()).map((k) => ({ key: k.key, name: k.name.trim() || k.key, text: k.text.trim() }));
+      const keys = done.map((k) => k.key);
+      const twice = keys.find((k, i) => keys.indexOf(k) !== i);
+      if (twice) { toast(`"${twice}" is used twice`, true); return false; }
+      return JSON.stringify(done) === JSON.stringify(cfg.quicks) || save({ quicks: done }, msg);
+    }
+    function renderQuicks() {
+      const box = $('quicks');
+      box.innerHTML = quicks.length ? '' : '<div class="empty">None yet. Pick a site below, or make your own.</div>';
+      quicks.forEach((k) => {
+        const item = document.createElement('div');
+        item.className = 'item';
+        const row = document.createElement('button');
+        row.className = 'quick';
+        const paint = () => {
+          row.innerHTML = badge(k.text) + '<div class="text"><div></div><div class="sub"></div></div><kbd></kbd>';
+          row.querySelector('.text div').textContent = k.name || (k.text ? k.key : 'New quicklink');
+          row.querySelector('.sub').textContent = !k.text ? 'Fill this in' : !isLink(k.text) ? `Pastes: ${k.text}` : k.text.includes('{query}') ? `Type ${k.key || '…'} and a search` : `Opens ${k.text}`;
+          row.querySelector('kbd').textContent = k.key; row.querySelector('kbd').hidden = !k.key;
+        };
+        paint();
+        row.setAttribute('aria-expanded', editing === k);
+        row.onclick = () => { editing = editing === k ? null : k; if (editing !== k) quicks = quicks.filter((x) => x.key || x.text || x === editing); renderQuicks(); };
+        item.appendChild(row);
+        if (editing === k) {
+          const f = document.createElement('div');
+          f.className = 'edit';
+          f.innerHTML = '<label><span>Keyword</span><input data-f="key" placeholder="yt" spellcheck="false" maxlength="20" /></label><label><span>Name</span><input data-f="name" placeholder="YouTube" spellcheck="false" /></label><label><span>Link or text</span><textarea data-f="text" placeholder="https://site.com/search?q={query}&#10;or any text to paste" spellcheck="false"></textarea></label><div class="end"><button class="primary">Done</button><button>Delete</button></div>';
+          f.querySelectorAll('[data-f]').forEach((el) => {
+            el.value = k[el.dataset.f];
+            el.oninput = () => { k[el.dataset.f] = el.value; paint(); };
+            el.onchange = () => saveQuicks().then(() => { if (document.activeElement !== el) el.value = k[el.dataset.f]; });
+          });
+          const [ok, del] = f.querySelectorAll('button');
+          ok.onclick = async () => {
+            if (!k.key.trim() || !k.text.trim()) return toast('It needs a keyword, and a link or text', true);
+            if (await saveQuicks()) { editing = null; renderQuicks(); }
+          };
+          del.onclick = () => { quicks = quicks.filter((x) => x !== k); editing = null; renderQuicks(); saveQuicks('Deleted'); };
+          item.appendChild(f);
+        }
+        box.appendChild(item);
+      });
+      renderSites();
+    }
+    function renderSites() {
+      const box = $('sites');
+      box.innerHTML = '';
+      const add = (html, on) => { const b = document.createElement('button'); b.className = 'site'; b.innerHTML = html; b.onclick = on; box.appendChild(b); };
+      const start = (k) => { quicks.push(k); editing = k.text ? null : k; renderQuicks(); };
+      add('<span class="badge"><svg class="txt" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span><span>Your own<small>Link or text</small></span>', () => {
+        start({ key: '', name: '', text: '' });
+        const f = $('quicks').querySelector('.edit input');
+        f.scrollIntoView({ block: 'center' }); f.focus();
+      });
+      const host = (u) => u.replace(/[?{].*/, '');
+      SITES.filter((s) => !quicks.some((k) => host(k.text) === host(s[2]))).forEach(([key, name, text]) => {
+        const free = quicks.some((k) => k.key === key) ? name.toLowerCase().replace(/\s/g, '') : key;
+        add(badge(text) + `<span>${name}<small>${free}</small></span>`, () => { start({ key: free, name, text }); saveQuicks(`Added: type ${free}`); });
+      });
     }
 
     // ---------- images & pdfs ----------
@@ -458,8 +671,6 @@
         box.appendChild(row);
       });
     }
-    $('ocr').onchange = (e) => save({ ocr_images: e.target.checked }).then((ok) => ok || (e.target.checked = !e.target.checked));
-    $('pdf').onchange = (e) => save({ index_pdfs: e.target.checked }).then((ok) => ok || (e.target.checked = !e.target.checked));
     $('addFolder').onclick = async () => {
       const d = await invoke('pick_folder');
       if (!d) return;
@@ -474,7 +685,7 @@
     $('gh').onclick = () => invoke('maintenance', { what: 'github' });
     $('forget').onclick = async () => {
       const b = $('forget');
-      if (b.dataset.armed) { await invoke('maintenance', { what: 'forget' }); delete b.dataset.armed; b.textContent = 'Forget'; toast('Learned results cleared'); return; }
+      if (b.dataset.armed) { await invoke('maintenance', { what: 'forget' }); delete b.dataset.armed; b.textContent = 'Forget'; toast('Learned results and suggestions cleared'); return; }
       b.dataset.armed = 1; b.textContent = 'Click again to confirm';
       setTimeout(() => { delete b.dataset.armed; b.textContent = 'Forget'; }, 3000);
     };
@@ -511,8 +722,8 @@
     function renderStatus(s) {
       $('contentStatus').textContent = (cfg.ocr_images || cfg.index_pdfs) ? s.content : 'Off';
       $('pulse').className = /Reading|indexing/i.test(s.content) ? 'pulse busy' : 'pulse';
-      $('filesSub').textContent = s.indexingFiles ? `Scanning your drives… ${s.files.toLocaleString()} so far` : `${s.files.toLocaleString()} files and folders indexed on every drive`;
-      $('learnSub').textContent = s.learned ? `Seek remembers what you picked for ${s.learned} searches and ranks it first` : 'Nothing learned yet: pick results and Seek ranks them first next time';
+      $('filesSub').textContent = !cfg.files ? 'Off (Performance)' : s.indexingFiles ? `Scanning your drives… ${s.files.toLocaleString()} so far` : `${s.files.toLocaleString()} files and folders indexed on every drive`;
+      $('learnSub').textContent = s.learned || s.suggested ? `What you picked for ${s.learned} searches, ranked first next time, and ${s.suggested} things you opened, for suggestions` : 'Nothing learned yet: pick results and Seek ranks them first next time';
     }
     async function load() {
       const s = await invoke('settings_get');
@@ -522,7 +733,8 @@
       $('updTitle').textContent = 'Seek ' + s.version;
       showKeys(cfg.hotkey);
       if (s.hotkeyError) { $('hkSub').textContent = s.hotkeyError; $('hkSub').className = 'sub err'; }
-      $('ocr').checked = cfg.ocr_images; $('pdf').checked = cfg.index_pdfs;
+      paintFlags();
+      quicks = cfg.quicks.map((k) => ({ ...k })); renderQuicks();
       $('autostart').checked = s.autostart;
       $('autoCheck').checked = cfg.auto_check_updates; $('autoInstall').checked = cfg.auto_install_updates;
       for (const [id, val] of [['web', cfg.web_search], ['max', String(cfg.max_results)]]) {

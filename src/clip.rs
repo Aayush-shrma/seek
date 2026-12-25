@@ -1,0 +1,165 @@
+//! `/clip`: what was copied lately. Kept in memory only, so it's gone when Seek quits and never touches the disk.
+
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX: usize = 200;
+const MAX_BYTES: usize = 4 << 20;
+
+struct Clip {
+    id: u64,
+    text: String,
+    at: Instant,
+}
+
+#[derive(Default)]
+pub struct Clips {
+    /// Newest first.
+    list: Mutex<Vec<Clip>>,
+    on: AtomicBool,
+}
+
+impl Clips {
+    pub fn is_on(&self) -> bool {
+        self.on.load(Relaxed)
+    }
+    /// Turning it off also forgets everything.
+    pub fn set_on(&self, on: bool) {
+        self.on.store(on, Relaxed);
+        if !on {
+            self.clear();
+        }
+    }
+    pub fn clear(&self) {
+        self.list.lock().unwrap().clear();
+    }
+
+    fn add(&self, text: String) {
+        if text.trim().is_empty() || text.len() > MAX_BYTES / 4 {
+            return;
+        }
+        let mut l = self.list.lock().unwrap();
+        let id = l.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+        l.retain(|c| c.text != text); // copied again: move it to the top
+        l.insert(0, Clip { id, text, at: Instant::now() });
+        l.truncate(MAX);
+        while l.iter().map(|c| c.text.len()).sum::<usize>() > MAX_BYTES {
+            l.pop();
+        }
+    }
+
+    /// (id, first line, details) of the entries containing every word of `q`, newest first.
+    pub fn search(&self, q: &str, limit: usize) -> Vec<(u64, String, String)> {
+        let terms: Vec<String> = q.to_lowercase().split_whitespace().map(String::from).collect();
+        let l = self.list.lock().unwrap();
+        let hits = l.iter().filter(|c| {
+            let t = if terms.is_empty() { String::new() } else { c.text.to_lowercase() };
+            terms.iter().all(|w| t.contains(w))
+        });
+        hits.take(limit)
+            .map(|c| {
+                let lines = c.text.trim().lines().count();
+                let first: String = c.text.trim().lines().next().unwrap_or("").chars().take(200).collect();
+                let chars = c.text.chars().count();
+                let size = if lines > 1 { format!("{lines} lines · ") } else { String::new() };
+                (c.id, first, format!("{size}{chars} character{} · {}", if chars == 1 { "" } else { "s" }, ago(c.at.elapsed())))
+            })
+            .collect()
+    }
+    pub fn get(&self, id: &str) -> Option<String> {
+        self.list.lock().unwrap().iter().find(|c| c.id.to_string() == id).map(|c| c.text.clone())
+    }
+    pub fn remove(&self, id: &str) {
+        self.list.lock().unwrap().retain(|c| c.id.to_string() != id);
+    }
+
+    pub fn watch(self: &Arc<Self>) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let mut last = version(); // what was copied before Seek started isn't ours to record
+            loop {
+                std::thread::sleep(Duration::from_millis(400));
+                let now = version();
+                if !me.is_on() {
+                    last = now;
+                    continue;
+                }
+                if now == last && now.is_some() {
+                    continue;
+                }
+                if private() {
+                    last = now;
+                    continue;
+                }
+                match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                    // still the version checked above, not a password copied since
+                    Ok(t) if version() == now && me.is_on() => {
+                        if now.is_some() || me.list.lock().unwrap().first().is_none_or(|c| c.text != t) {
+                            me.add(t);
+                        }
+                        last = now;
+                    }
+                    Err(arboard::Error::ContentNotAvailable) => last = now, // an image or files
+                    _ => {} // another app has it open: next round
+                }
+            }
+        });
+    }
+}
+
+/// Changes whenever the clipboard does. None: this system can't tell, compare the text instead.
+fn version() -> Option<u32> {
+    #[cfg(windows)]
+    return Some(unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() });
+    #[cfg(not(windows))]
+    None
+}
+
+/// Password managers mark what they copy with these formats, so clipboard histories leave it alone.
+fn private() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::core::w;
+        use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
+        [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("CanIncludeInClipboardHistory"), w!("Clipboard Viewer Ignore")]
+            .into_iter()
+            .any(|f| unsafe { IsClipboardFormatAvailable(RegisterClipboardFormatW(f)) }.is_ok())
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+fn ago(d: Duration) -> String {
+    match d.as_secs() {
+        0..=59 => "just now".into(),
+        s @ 60..=3599 => format!("{} min ago", s / 60),
+        s @ 3600..=86399 => format!("{} h ago", s / 3600),
+        s => format!("{} d ago", s / 86400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history() {
+        let c = Clips::default();
+        c.set_on(true);
+        ["one", "Two words\nmore", "  \n", "one"].into_iter().for_each(|t| c.add(t.into()));
+        let all = c.search("", 10);
+        assert_eq!(all.iter().map(|h| h.1.as_str()).collect::<Vec<_>>(), ["one", "Two words"], "blank skipped, repeat moved up");
+        let two = c.search("MORE two", 10);
+        assert_eq!(two[0].2, "2 lines · 14 characters · just now");
+        assert_eq!(c.get(&two[0].0.to_string()).unwrap(), "Two words\nmore");
+        c.remove(&two[0].0.to_string());
+        assert_eq!(c.search("", 10).len(), 1);
+        (0..MAX + 50).for_each(|i| c.add(format!("n{i}")));
+        assert_eq!(c.search("", 999).len(), MAX);
+        (0..9).for_each(|i| c.add(format!("{i}").repeat(MAX_BYTES / 4)));
+        assert_eq!(c.search("", 999).len(), 4, "capped by size too");
+        c.set_on(false);
+        assert!(c.search("", 10).is_empty(), "off forgets everything");
+    }
+}

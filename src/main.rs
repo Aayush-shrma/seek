@@ -3,10 +3,16 @@
 mod actions;
 mod apps;
 mod calc;
+mod clip;
 mod content;
+mod emoji;
 mod files;
 mod icon;
+#[cfg(windows)]
+mod uninstall;
 mod update;
+#[cfg(windows)]
+mod wifi;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -32,6 +38,69 @@ struct Config {
     look: Look,
     auto_check_updates: bool,
     auto_install_updates: bool,
+    /// What the user opens most, shown when the bar opens (below what they pinned).
+    home: bool,
+    clipboard: bool,
+    /// The file name index: by far the biggest part of Seek in RAM.
+    files: bool,
+    /// Real app icons and picture previews; plain symbols when off.
+    icons: bool,
+    /// low normal high. Settings switches the features above to match when it's picked; this is only what Seek does in the background.
+    mode: String,
+    quicks: Vec<Quick>,
+}
+
+/// The user's own keyword: a link ("yt cats", `{query}` is what follows the keyword) or a text to paste.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default)]
+#[serde(default)]
+struct Quick {
+    key: String,
+    name: String,
+    text: String,
+}
+
+impl Config {
+    /// Give RAM back this long after the bar closes. None: stay ready.
+    fn trim_after(&self) -> Option<std::time::Duration> {
+        match self.mode.as_str() {
+            "low" => Some(std::time::Duration::from_secs(3)),
+            "high" => None,
+            _ => Some(std::time::Duration::from_secs(30)),
+        }
+    }
+    /// Images and PDFs read at the same time.
+    fn readers(&self) -> usize {
+        if self.mode == "high" { 3 } else { 1 }
+    }
+}
+
+impl Quick {
+    fn is_link(&self) -> bool {
+        !self.text.contains(char::is_whitespace) && self.text.split_once("://").is_some_and(|(s, rest)| !s.is_empty() && !rest.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)))
+    }
+
+    fn find(&self, q: &str, lq: &str) -> Option<Item> {
+        if self.text.trim().is_empty() {
+            return None;
+        }
+        // its website, for the logo
+        let logo = |i: Item| Item { icon: if self.is_link() { self.text.clone() } else { String::new() }, ..i };
+        let asks = self.is_link() && self.text.contains("{query}");
+        if let Some((key, rest)) = q.split_once(' ').filter(|_| asks) {
+            if key.to_lowercase() == self.key {
+                let url = self.text.replace("{query}", &actions::url_encode(rest.trim()));
+                return Some(logo(item("web", format!("Search {} for \"{}\"", self.name, rest.trim()), self.name.clone(), url, 5000)));
+            }
+        }
+        let score = if lq == self.key { 600 } else { apps::score(&self.name.to_lowercase(), lq).filter(|s| *s >= 95)? + 200 };
+        Some(logo(if asks {
+            item("hint", &self.name, format!("Type {} and what to search for", self.key), format!("{} ", self.key), score)
+        } else if self.is_link() {
+            item("url", &self.name, &self.text, &self.text, score)
+        } else {
+            item("snip", &self.name, self.text.split_whitespace().collect::<Vec<_>>().join(" "), &self.text, score)
+        }))
+    }
 }
 
 /// How the bar looks; the palettes themselves live in ui/themes.js.
@@ -55,25 +124,25 @@ impl Default for Look {
 impl Look {
     fn width(&self) -> f64 {
         match self.size.as_str() {
-            "compact" => 600.0,
-            "large" => 780.0,
+            "compact" => 560.0,
+            "large" => 840.0,
             _ => 680.0,
         }
     }
     /// Page zoom of the bar (= ZOOM in the settings page's preview).
     fn zoom(&self) -> f64 {
         match self.size.as_str() {
-            "compact" => 0.92,
-            "large" => 1.12,
+            "compact" => 0.88,
+            "large" => 1.2,
             _ => 1.0,
         }
     }
     /// Top of the bar, as a share of the screen height.
     fn top(&self) -> f64 {
         match self.position.as_str() {
-            "high" => 0.18,
-            "center" => 0.36,
-            _ => 0.27,
+            "high" => 0.12,
+            "center" => 0.38,
+            _ => 0.25,
         }
     }
 }
@@ -98,6 +167,19 @@ impl Default for Config {
             look: Look::default(),
             auto_check_updates: true,
             auto_install_updates: false,
+            home: true,
+            clipboard: true,
+            files: true,
+            icons: true,
+            mode: "normal".into(),
+            quicks: [
+                ("yt", "YouTube", "https://www.youtube.com/results?search_query={query}"),
+                ("gh", "GitHub", "https://github.com/search?q={query}"),
+                ("wiki", "Wikipedia", "https://en.wikipedia.org/w/index.php?search={query}"),
+                ("maps", "Google Maps", "https://www.google.com/maps/search/{query}"),
+            ]
+            .map(|(key, name, text)| Quick { key: key.into(), name: name.into(), text: text.into() })
+            .into(),
         }
     }
 }
@@ -105,12 +187,70 @@ impl Default for Config {
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 struct Item {
-    kind: String, // app file dir img pdf calc web url shell sys hint info
+    kind: String, // app file dir img pdf calc web url shell sys hint info clip emoji snip wifi
     title: String,
     sub: String,
     path: String,
     score: i32,
     confirm: bool,
+    pinned: bool,
+    /// Heading above this row.
+    group: String,
+    /// What the UI draws the icon from, if not `path`: a website (its logo) or a Wi-Fi network's state.
+    icon: String,
+}
+
+/// What an empty bar shows. Its own file: older versions of Seek reject a history.json with unknown keys.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Home {
+    pins: Vec<Item>,
+    used: Vec<Used>,
+}
+
+/// Something the user opened or searched the web for. `score` halves every two weeks and grows by 1 with each use,
+/// so habits rise, and what was only needed last month makes room.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Used {
+    item: Item,
+    score: f64,
+    times: u32,
+    /// Unix seconds.
+    last: u64,
+}
+
+impl Used {
+    fn score_at(&self, now: u64) -> f64 {
+        self.score * 0.5f64.powf(now.saturating_sub(self.last) as f64 / (14.0 * 86400.0))
+    }
+}
+
+impl Home {
+    fn note(&mut self, i: Item, now: u64) {
+        let mut u = match self.used.iter().position(|u| u.item.path == i.path) {
+            Some(at) => self.used.swap_remove(at),
+            None => Used::default(),
+        };
+        u = Used { score: u.score_at(now) + 1.0, times: u.times + 1, last: now, item: i };
+        if self.used.len() >= 300 {
+            if let Some(least) = (0..self.used.len()).min_by(|&a, &b| self.used[a].score_at(now).total_cmp(&self.used[b].score_at(now))) {
+                self.used.swap_remove(least);
+            }
+        }
+        self.used.push(u);
+    }
+
+    /// Best first. Once is not a habit: only what was used at least twice.
+    fn habits(&self, now: u64) -> Vec<&Item> {
+        let mut u: Vec<(f64, &Item)> = self.used.iter().filter(|u| u.times >= 2).map(|u| (u.score_at(now), &u.item)).collect();
+        u.sort_by(|a, b| b.0.total_cmp(&a.0));
+        u.into_iter().map(|u| u.1).collect()
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// What the user opens: overall, and per typed query, so "power" learns to mean PowerShell.
@@ -145,6 +285,9 @@ struct Core {
     apps: RwLock<Vec<apps::App>>,
     history: Mutex<History>,
     history_path: PathBuf,
+    home: Mutex<Home>,
+    home_path: PathBuf,
+    clips: Arc<clip::Clips>,
     hotkey_error: Mutex<Option<String>>,
     /// The latest keystroke the UI searched for (its `seq`); older file searches are skipped.
     newest: std::sync::atomic::AtomicU64,
@@ -153,34 +296,76 @@ struct Core {
 }
 
 fn item(kind: &str, title: impl Into<String>, sub: impl Into<String>, path: impl Into<String>, score: i32) -> Item {
-    Item { kind: kind.into(), title: title.into(), sub: sub.into(), path: path.into(), score, confirm: false }
+    Item { kind: kind.into(), title: title.into(), sub: sub.into(), path: path.into(), score, ..Default::default() }
 }
 
 const COMMANDS: &[(&str, &str)] = &[
     ("/img ", "Search text inside images (OCR)"),
     ("/pdf ", "Search text inside PDFs"),
+    ("/clip ", "Clipboard history"),
+    ("/emoji ", "Find an emoji"),
+    #[cfg(windows)]
+    ("/wifi ", "Connect, disconnect, copy a password"),
     ("> ", "Run a PowerShell command"),
     ("g ", "Search the web"),
 ];
 
+/// `s` without `prefix` in front, whatever the capitals: /WIFI is /wifi.
+fn strip<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len()).filter(|p| p.eq_ignore_ascii_case(prefix)).map(|_| &s[prefix.len()..])
+}
+
 impl Core {
     /// `with_files: false` answers instantly (apps, calc, commands); the UI then asks again with files.
     fn search(&self, raw: &str, with_files: bool) -> Vec<Item> {
+        let mut out = self.results(raw, with_files);
+        let home = self.home.lock().unwrap();
+        out.iter_mut().for_each(|i| i.pinned = home.pins.iter().any(|p| p.path == i.path));
+        out
+    }
+
+    fn results(&self, raw: &str, with_files: bool) -> Vec<Item> {
         let q = raw.trim();
         let (max, web_search) = {
             let c = self.cfg.read().unwrap();
             (c.max_results, c.web_search.clone())
         };
         if q.is_empty() {
-            return vec![];
+            return self.home_items();
+        }
+        let after = |cmd: &str| strip(q, cmd).filter(|r| r.is_empty() || r.starts_with(' ')).map(str::trim);
+        if let Some(rest) = after("/clip") {
+            let hits = self.clips.search(rest, max);
+            if hits.is_empty() {
+                let (t, s) = match (self.clips.is_on(), rest.is_empty()) {
+                    (false, _) => ("Clipboard history is off", "Turn it on in Settings → General"),
+                    (_, true) => ("Nothing copied yet", "Text you copy from now on shows up here"),
+                    _ => ("No matches", ""),
+                };
+                return vec![item("info", t, s, "", 0)];
+            }
+            return hits.into_iter().map(|(id, t, s)| item("clip", t, s, id.to_string(), 0)).collect();
+        }
+        if let Some(rest) = after("/emoji") {
+            let hits = emoji::search(rest, max);
+            if hits.is_empty() {
+                return vec![item("info", "No matches", "", "", 0)];
+            }
+            return hits.into_iter().map(|(e, name, code)| item("emoji", name, if code.is_empty() { String::new() } else { format!(":{code}:") }, e, 0)).collect();
+        }
+        #[cfg(windows)]
+        if let Some(rest) = after("/wifi") {
+            return wifi_items(rest);
         }
         for (cmd, kind) in [("/img", "img"), ("/pdf", "pdf")] {
-            if let Some(rest) = q.strip_prefix(cmd).filter(|r| r.is_empty() || r.starts_with(' ')) {
+            if let Some(rest) = after(cmd) {
                 // empty query lists the newest files that contain text
-                let hits = self.content.search(rest.trim(), kind, max);
-                let status = self.content.status.lock().unwrap().clone();
+                let hits = self.content.search(rest, kind, max);
+                let (images, pdfs) = { let c = self.cfg.read().unwrap(); (c.ocr_images, c.index_pdfs) };
+                let on = if kind == "img" { images } else { pdfs };
+                let status = if on { self.content.status.lock().unwrap().clone() } else { "This is off: turn it on in Settings → Performance".into() };
                 if hits.is_empty() {
-                    return vec![item("info", if rest.trim().is_empty() { "Nothing with text indexed yet" } else { "No matches" }, status, "", 0)];
+                    return vec![item("info", if rest.is_empty() { "Nothing with text indexed yet" } else { "No matches" }, status, "", 0)];
                 }
                 let mut out: Vec<Item> = hits
                     .into_iter()
@@ -194,13 +379,13 @@ impl Core {
             }
         }
         if q.starts_with('/') && !q[1..].contains(['/', ' ']) {
-            return COMMANDS.iter().filter(|(c, _)| c.starts_with(q)).map(|(c, d)| item("hint", c.trim(), *d, *c, 0)).collect();
+            return COMMANDS.iter().filter(|(c, _)| strip(c, q).is_some()).map(|(c, d)| item("hint", c.trim(), *d, *c, 0)).collect();
         }
         if let Some(cmd) = raw.trim_start().strip_prefix('>') {
             let cmd = cmd.trim();
             return vec![item("shell", if cmd.is_empty() { "Type a command to run" } else { cmd }, if cfg!(windows) { "Run in PowerShell" } else { "Run in terminal" }, cmd, 0)];
         }
-        if let Some(w) = raw.trim_start().strip_prefix("g ") {
+        if let Some(w) = strip(raw.trim_start(), "g ") {
             return vec![item("web", format!("Search the web for \"{}\"", w.trim()), web_search.clone(), format!("{}{}", web_search, actions::url_encode(w.trim())), 0)];
         }
 
@@ -212,8 +397,19 @@ impl Core {
         if let Some(v) = calc::eval(q) {
             out.push(item("calc", calc::fmt(v), "Enter to copy the result", calc::fmt(v), 10_000));
         }
-        if !q.contains(' ') && q.contains('.') && !q.ends_with('.') && (q.starts_with("http") || q.split('.').next_back().is_some_and(|t| (2..=6).contains(&t.len()) && t.chars().all(|c| c.is_ascii_alphabetic()))) && !std::path::Path::new(q).exists() {
-            let url = if q.starts_with("http") { q.to_string() } else { format!("https://{q}") };
+        if let Some((v, unit)) = calc::convert(q) {
+            out.push(item("calc", format!("{} {unit}", calc::fmt(v)), "Enter to copy the number", calc::fmt(v), 10_000));
+        }
+        out.extend(self.cfg.read().unwrap().quicks.iter().filter_map(|k| k.find(q, &lq)));
+        for (title, cmd) in [("Clipboard history", "/clip "), ("Emoji", "/emoji "), #[cfg(windows)] ("Wi-Fi networks and passwords", "/wifi "), #[cfg(windows)] ("Wifi", "/wifi ")] {
+            if let Some(s) = apps::score(&title.to_lowercase(), &lq).filter(|s| *s >= 95 && lq.len() >= 3) {
+                if !out.iter().any(|o: &Item| o.path == cmd) {
+                    out.push(item("hint", title, format!("Same as typing {}", cmd.trim()), cmd, 150 + s));
+                }
+            }
+        }
+        if !q.contains(' ') && q.contains('.') && !q.ends_with('.') && (lq.starts_with("http") || q.split('.').next_back().is_some_and(|t| (2..=6).contains(&t.len()) && t.chars().all(|c| c.is_ascii_alphabetic()))) && !std::path::Path::new(q).exists() {
+            let url = if lq.starts_with("http") { q.to_string() } else { format!("https://{q}") };
             out.push(item("url", format!("Open {url}"), "Open in browser", url, 120));
         }
         for a in self.apps.read().unwrap().iter() {
@@ -241,16 +437,61 @@ impl Core {
             let b = hist.boost(&lq, &p);
             out.push(item(if h.dir { "dir" } else { "file" }, name, sub, p, h.score + b));
         }
+        drop(hist);
         out.sort_by_key(|i| -i.score);
         out.truncate(max);
-        if self.files.building.load(Relaxed) && self.files.ix.read().unwrap().len() == 0 {
+        if with_files && self.files.building.load(Relaxed) && self.files.ix.read().unwrap().len() == 0 {
             out.push(item("info", format!("Indexing files… {} so far", self.files.progress.load(Relaxed)), "First scan takes a minute; later starts are instant", "", 0));
         }
         out.push(item("web", format!("Search the web for \"{q}\""), "Web search", format!("{}{}", web_search, actions::url_encode(q)), -100_000));
         out
     }
 
-    fn remember(&self, key: &str, q: &str) {
+    /// What an empty bar shows: pins, then what this user opens most. Nothing on a new install; it fills up with use.
+    fn home_items(&self) -> Vec<Item> {
+        const HABITS: usize = 6;
+        let on = self.cfg.read().unwrap().home;
+        let (pins, habits) = {
+            let h = self.home.lock().unwrap();
+            let habits: Vec<Item> = if on { h.habits(now()).into_iter().filter(|i| !h.pins.iter().any(|p| p.path == i.path)).take(HABITS * 3).cloned().collect() } else { vec![] };
+            (h.pins.clone(), habits)
+        };
+        // network paths aren't checked: a server that's away would hang the bar for seconds
+        let there = |i: &Item| i.path.starts_with("shell:") || i.path.contains("://") || i.path.starts_with(r"\\") || i.kind == "shell" || std::path::Path::new(&i.path).exists();
+        let mut out: Vec<Item> = pins.into_iter().filter(there).map(|i| Item { group: "Pinned".into(), ..i }).collect();
+        out.extend(habits.into_iter().filter(there).take(HABITS).map(|i| Item { group: "Suggestions".into(), ..i }));
+        out
+    }
+
+    fn save_home(&self, h: &Home) {
+        if let Ok(s) = serde_json::to_string(h) {
+            let _ = std::fs::write(&self.home_path, s);
+        }
+    }
+
+    fn pin(&self, i: &Item, on: bool) {
+        let mut h = self.home.lock().unwrap();
+        h.pins.retain(|p| p.path != i.path);
+        if on {
+            h.pins.push(saved(i));
+        }
+        self.save_home(&h);
+    }
+
+    fn unsuggest(&self, i: &Item) {
+        let mut h = self.home.lock().unwrap();
+        h.used.retain(|u| u.item.path != i.path);
+        self.save_home(&h);
+    }
+
+    fn remember(&self, i: &Item, q: &str) {
+        let key = i.path.as_str();
+        // Seek itself is already open
+        if !(i.kind == "app" && i.title == "Seek") {
+            let mut home = self.home.lock().unwrap();
+            home.note(saved(i), now());
+            self.save_home(&home);
+        }
         let mut h = self.history.lock().unwrap();
         *h.opens.entry(key.to_string()).or_default() += 1;
         let q = q.trim().to_lowercase();
@@ -263,15 +504,76 @@ impl Core {
     }
 }
 
+/// A result as pins and suggestions keep it: an image or PDF found by its text is just a file there.
+fn saved(i: &Item) -> Item {
+    if i.kind == "img" || i.kind == "pdf" {
+        let dir = std::path::Path::new(&i.path).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+        return item("file", &i.title, dir, &i.path, 0);
+    }
+    Item { icon: i.icon.clone(), ..item(&i.kind, &i.title, &i.sub, &i.path, 0) }
+}
+
+#[cfg(windows)]
+fn wifi_items(q: &str) -> Vec<Item> {
+    let ctl = |title: &str, sub: &str, id: &str| Item { group: "Wi-Fi".into(), ..item("sys", title, sub, id, 0) };
+    let settings = || ctl("Wi-Fi settings", "Open them in Windows", "wifi-settings");
+    let q = q.to_lowercase();
+    let mut out = vec![];
+    let nets = match wifi::list() {
+        wifi::State::NoAdapter => return vec![item("info", "No Wi-Fi adapter found", "It may be switched off in Windows", "", 0), settings()],
+        wifi::State::Off => return vec![ctl("Turn Wi-Fi on", "It's off right now", "wifi-on"), settings()],
+        wifi::State::NoLocation(l) => {
+            out.push(ctl("Show nearby networks", "Windows hides them until location access is on: open that setting", "location-settings"));
+            l
+        }
+        wifi::State::On(l) => l,
+    };
+    out.extend(nets.into_iter().filter(|n| q.split_whitespace().all(|w| n.ssid.to_lowercase().contains(w))).map(|n| {
+        let saved = n.profile.is_some();
+        let group = if n.connected { "Connected" } else if n.signal.is_some() { "In range" } else if saved { "Saved" } else { "Other" };
+        let lock = if n.secure { "Secured" } else { "Open, no password" };
+        let sub = match n.signal {
+            _ if n.connected => "Connected".to_string(),
+            Some(s) if saved => format!("Saved · signal {s}%"),
+            Some(s) => format!("{lock} · signal {s}%"),
+            None => "Out of range · password saved".into(),
+        };
+        // bars 0-4, then flags
+        let icon = format!("{}{}{}{}", n.signal.map_or(if n.connected { 4 } else { 0 }, |s| (s + 24) / 25), if n.secure { " secure" } else { "" }, if saved { " saved" } else { "" }, if n.connected { " on" } else { "" });
+        Item { group: group.into(), icon, ..item("wifi", &n.ssid, sub, &n.ssid, 0) }
+    }));
+    if q.is_empty() {
+        out.push(ctl("Turn Wi-Fi off", "", "wifi-off"));
+        out.push(settings());
+    } else if out.is_empty() {
+        out.push(item("info", "No matches", "", "", 0));
+    }
+    out
+}
+
+/// None: not a Wi-Fi action. These leave the bar open, except copying the password.
+#[cfg(windows)]
+fn wifi_act(action: &str, i: &Item, password: &str) -> Option<Result<(), String>> {
+    Some(match (action, i.kind.as_str()) {
+        ("open", "wifi") => wifi::connect(&i.path, None),
+        ("join", "wifi") => wifi::connect(&i.path, Some(password)),
+        ("disconnect", "wifi") => wifi::disconnect(),
+        ("forget", "wifi") => wifi::forget(&i.path),
+        ("open", "sys") if i.path == "wifi-on" || i.path == "wifi-off" => wifi::radio(i.path == "wifi-on"),
+        _ => return None,
+    })
+}
+
 #[tauri::command]
 async fn search(core: State<'_, Arc<Core>>, q: String, files: bool, seq: u64) -> Result<Vec<Item>, String> {
     core.newest.fetch_max(seq, Relaxed);
-    if !files {
+    // apps, sums and keywords take a millisecond; what starts with / may ask a database or the Wi-Fi adapter
+    if !files && !q.trim_start().starts_with('/') {
         return Ok(core.search(&q, false));
     }
     // off the async workers: on a PC with few cores, slow file searches would otherwise block the next keystroke's answer
     let core = core.inner().clone();
-    let run = move || if seq < core.newest.load(Relaxed) { vec![] } else { core.search(&q, true) }; // the UI drops outdated answers anyway
+    let run = move || if seq < core.newest.load(Relaxed) { vec![] } else { core.search(&q, files) }; // the UI drops outdated answers anyway
     tauri::async_runtime::spawn_blocking(run).await.map_err(|e| e.to_string())
 }
 
@@ -279,7 +581,25 @@ async fn search(core: State<'_, Arc<Core>>, q: String, files: bool, seq: u64) ->
 async fn act(app: AppHandle, core: State<'_, Arc<Core>>, item: Item, action: String, q: Option<String>) -> Result<(), String> {
     let q = q.unwrap_or_default();
     let p = item.path.as_str();
+    #[cfg(windows)]
+    if item.kind == "wifi" || p.starts_with("wifi-") {
+        let (a, i, q) = (action.clone(), item.clone(), q.clone());
+        if let Some(r) = tauri::async_runtime::spawn_blocking(move || wifi_act(&a, &i, &q)).await.map_err(|e| e.to_string())? {
+            return r;
+        }
+    }
+    let clip = || core.clips.get(p).ok_or_else(|| "That's no longer in the clipboard history".to_string());
     let r = match (action.as_str(), item.kind.as_str()) {
+        ("open", "clip") => clip().and_then(|t| actions::paste(&t)),
+        ("copy", "clip") => clip().and_then(|t| actions::copy(&t)),
+        ("open", "emoji" | "snip") => actions::paste(p),
+        // these change the list and leave the bar open
+        ("forget", "clip") => return Ok(core.clips.remove(p)),
+        ("pin", _) => return Ok(core.pin(&item, true)),
+        ("unpin", _) => return Ok(core.pin(&item, false)),
+        ("unsuggest", _) => return Ok(core.unsuggest(&item)),
+        #[cfg(windows)]
+        ("password", "wifi") => wifi::password(p).and_then(|k| actions::copy_secret(&k)),
         ("open", "calc") | ("copy", _) => actions::copy(p),
         ("open", "sys") => match p {
             "reindex" => Ok(core.files.rebuild()),
@@ -288,11 +608,11 @@ async fn act(app: AppHandle, core: State<'_, Arc<Core>>, item: Item, action: Str
         },
         ("open", "shell") => actions::terminal(&dirs::home_dir().unwrap_or_default(), Some(p)),
         ("open", _) => {
-            core.remember(p, &q);
+            core.remember(&item, &q);
             actions::open(p)
         }
         ("admin", _) => {
-            core.remember(p, &q);
+            core.remember(&item, &q);
             actions::run_admin(p)
         }
         ("folder", _) => actions::reveal(p),
@@ -300,7 +620,20 @@ async fn act(app: AppHandle, core: State<'_, Arc<Core>>, item: Item, action: Str
         ("copy_path", _) => actions::copy(p),
         ("copy_name", _) => actions::copy(&item.title),
         ("openwith", _) => actions::open_with(p),
-        ("trash", _) => actions::trash(p),
+        // the bar stays open, so several can go in a row
+        ("trash" | "delete", "file" | "dir" | "img" | "pdf") => {
+            let (p, for_good) = (item.path.clone(), action == "delete");
+            return tauri::async_runtime::spawn_blocking(move || actions::delete(&p, for_good)).await.map_err(|e| e.to_string())?;
+        }
+        #[cfg(windows)]
+        ("uninstall", "app") => {
+            let i = item.clone();
+            tauri::async_runtime::spawn_blocking(move || uninstall::run(&i.title, &i.path)).await.map_err(|e| e.to_string())?.map(|gone| {
+                if gone {
+                    core.apps.write().unwrap().retain(|a| a.target != item.path);
+                }
+            })
+        }
         ("quick", _) => actions::quick_access(p),
         ("props", _) => {
             let p = p.to_string();
@@ -321,13 +654,54 @@ async fn act(app: AppHandle, core: State<'_, Arc<Core>>, item: Item, action: Str
     r
 }
 
+/// What "Uninstall" would remove, for the question before it.
+#[tauri::command]
+async fn uninstall_name(item: Item) -> Option<String> {
+    #[cfg(windows)]
+    return tauri::async_runtime::spawn_blocking(move || uninstall::name(&item.title, &item.path)).await.ok()?;
+    #[cfg(not(windows))]
+    {
+        let _ = item;
+        None
+    }
+}
+
+/// A result is being dragged out of the bar. Returns when it's dropped.
+#[tauri::command]
+async fn drag(app: AppHandle, window: WebviewWindow, core: State<'_, Arc<Core>>, item: Item) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let is_file = matches!(item.kind.as_str(), "app" | "file" | "dir" | "img" | "pdf");
+        let text = if item.kind == "clip" { core.clips.get(&item.path).unwrap_or_default() } else { item.path.clone() };
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Windows runs the whole drag inside this call, on the thread that owns the window
+        app.run_on_main_thread(move || { let _ = tx.send(actions::drag(hwnd, is_file.then_some(item.path.as_str()), &text)); }).map_err(|e| e.to_string())?;
+        let taken = tauri::async_runtime::spawn_blocking(move || rx.recv()).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())??;
+        if taken {
+            hide_bar(&window);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (app, window, core, item);
+    Ok(())
+}
+
+/// Files dropped on the bar, as results.
+#[tauri::command]
+fn dropped(window: WebviewWindow, paths: Vec<PathBuf>) -> Vec<Item> {
+    let _ = window.set_focus();
+    let text = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
+    paths.iter().filter(|p| p.exists()).map(|p| item(if p.is_dir() { "dir" } else { "file" }, text(p.file_name()), text(p.parent().map(|d| d.as_os_str())), p.to_string_lossy(), 0)).collect()
+}
+
 #[tauri::command]
 fn resize(window: WebviewWindow, core: State<'_, Arc<Core>>, h: f64) {
     let (width, zoom) = {
         let c = core.cfg.read().unwrap();
         (c.look.width(), c.look.zoom())
     };
-    let _ = window.set_size(LogicalSize::new(width, (h * zoom).clamp(40.0, 760.0)));
+    let _ = window.set_size(LogicalSize::new(width, (h * zoom).ceil().clamp(40.0, 760.0)));
 }
 
 #[tauri::command]
@@ -341,6 +715,7 @@ fn info(core: State<'_, Arc<Core>>) -> serde_json::Value {
     let files = if core.files.building.load(Relaxed) { format!("indexing… {}", core.files.progress.load(Relaxed)) } else { format!("{n} files") };
     serde_json::json!({
         "os": std::env::consts::OS,
+        "icons": core.cfg.read().unwrap().icons,
         "files": files,
         "content": core.content.status.lock().unwrap().clone(),
         "hotkey": core.cfg.read().unwrap().hotkey,
@@ -348,20 +723,16 @@ fn info(core: State<'_, Arc<Core>>) -> serde_json::Value {
     })
 }
 
-/// Windows draws a light 1px frame (plus a white resize rim at high DPI) around borderless windows
-/// when the system app theme is light; make the frame dark and the corners round.
+/// The bar's window is see-through and the page draws its shape; Windows must add no corners or frame of its own.
 #[cfg(windows)]
-fn dark_frame(w: &WebviewWindow) {
+fn no_frame(w: &WebviewWindow) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND};
     let Ok(h) = w.hwnd() else { return };
     let hwnd = HWND(h.0 as _);
-    let dark: u32 = 1;
-    let border: u32 = 0x003a3a3a; // COLORREF 0x00BBGGRR
     unsafe {
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND as *const _ as _, 4);
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const _ as _, 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_DONOTROUND as *const _ as _, 4);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE as *const _ as _, 4);
     }
 }
 
@@ -371,39 +742,25 @@ fn hex_rgb(h: &str) -> Option<(u8, u8, u8)> {
     Some(((n >> 16) as u8, (n >> 8) as u8, n as u8))
 }
 
-/// The window around the page follows the theme: light/dark title & frame, background (no white flash), corners, border.
+/// The window around the page follows the theme: the bar's zoom, and Settings' title bar and background (no white flash).
 #[tauri::command]
-fn frame_style(window: WebviewWindow, core: State<'_, Arc<Core>>, bg: String, border: String, light: bool, system: bool, shape: String) {
+fn frame_style(window: WebviewWindow, core: State<'_, Arc<Core>>, bg: String, light: bool, system: bool) {
+    let _ = window.set_theme(if system { None } else if light { Some(tauri::Theme::Light) } else { Some(tauri::Theme::Dark) });
     if window.label() == "main" {
         let _ = window.set_zoom(core.cfg.read().unwrap().look.zoom());
+        #[cfg(windows)]
+        no_frame(&window); // a theme change can bring the frame back
+        return;
     }
-    let _ = window.set_theme(if system { None } else if light { Some(tauri::Theme::Light) } else { Some(tauri::Theme::Dark) });
     if let Some((r, g, b)) = hex_rgb(&bg) {
         let _ = window.set_background_color(Some(tauri::window::Color(r, g, b, 255)));
     }
     #[cfg(windows)]
-    {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::Graphics::Dwm::*;
-        let Ok(h) = window.hwnd() else { return };
-        let hwnd = HWND(h.0 as _);
+    if let Ok(h) = window.hwnd() {
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
         let dark: u32 = (!light) as u32;
-        let corner = match shape.as_str() {
-            "square" => DWMWCP_DONOTROUND,
-            "small" => DWMWCP_ROUNDSMALL,
-            _ => DWMWCP_ROUND,
-        };
-        let border = hex_rgb(&border).map(|(r, g, b)| (b as u32) << 16 | (g as u32) << 8 | r as u32).unwrap_or(0x003a3a3a); // COLORREF is BGR
-        unsafe {
-            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
-            if window.label() == "main" {
-                let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as _, 4);
-                let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const _ as _, 4);
-            }
-        }
+        let _ = unsafe { DwmSetWindowAttribute(windows::Win32::Foundation::HWND(h.0 as _), DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4) };
     }
-    #[cfg(not(windows))]
-    let _ = (border, shape);
 }
 
 #[tauri::command]
@@ -519,6 +876,7 @@ fn settings_get(app: AppHandle, core: State<'_, Arc<Core>>) -> serde_json::Value
         "content": core.content.status.lock().unwrap().clone(),
         "hotkeyError": core.hotkey_error.lock().unwrap().clone(),
         "version": env!("CARGO_PKG_VERSION"),
+        "suggested": core.home.lock().unwrap().used.len(),
         "learned": core.history.lock().unwrap().picks.len(),
         "update": core.update.lock().unwrap().clone(),
     })
@@ -538,6 +896,9 @@ fn settings_save(app: AppHandle, core: State<'_, Arc<Core>>, cfg: Config) -> Res
     if cfg.content_dirs != old.content_dirs || cfg.ocr_images != old.ocr_images || cfg.index_pdfs != old.index_pdfs {
         core.content.configure(cfg.content_dirs.clone(), cfg.ocr_images, cfg.index_pdfs);
     }
+    core.clips.set_on(cfg.clipboard);
+    core.content.readers.store(cfg.readers(), Relaxed);
+    core.files.set_on(cfg.files);
     std::fs::write(&core.cfg_path, serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let look_changed = cfg.look != old.look;
     *core.cfg.write().unwrap() = cfg.clone();
@@ -578,7 +939,11 @@ fn maintenance(core: State<'_, Arc<Core>>, what: String) -> Result<(), String> {
             let mut h = core.history.lock().unwrap();
             *h = History::default();
             std::fs::write(&core.history_path, "{}").map_err(|e| e.to_string())?;
+            let mut home = core.home.lock().unwrap();
+            home.used.clear(); // pins were a choice, they stay
+            core.save_home(&home);
         }
+        "clear_clips" => core.clips.clear(),
         "config" => actions::open(&core.cfg_path.to_string_lossy())?,
         "github" => actions::open("https://github.com/Aayush-shrma/seek")?,
         _ => return Err(format!("unknown: {what}")),
@@ -588,12 +953,13 @@ fn maintenance(core: State<'_, Arc<Core>>, what: String) -> Result<(), String> {
 
 fn hide_bar(w: &WebviewWindow) {
     let _ = w.hide();
+    let Some(after) = w.try_state::<Arc<Core>>().and_then(|c| c.cfg.read().unwrap().trim_after()) else { return };
     webview_memory(w, true);
     // after a while in the tray, hand Seek's RAM (mostly the file index) back to Windows; `toggle` warms it again
     let shown = SHOWN.load(Relaxed);
     let w = w.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(30));
+        std::thread::sleep(after);
         if SHOWN.load(Relaxed) == shown && !w.is_visible().unwrap_or(true) {
             trim_memory();
         }
@@ -632,20 +998,25 @@ fn toggle(app: &AppHandle) {
         hide_bar(&w);
         return;
     }
+    actions::remember_window();
     webview_memory(&w, false);
     SHOWN.fetch_add(1, Relaxed);
     if let Some(core) = app.try_state::<Arc<Core>>() {
         let ix = core.files.ix.read().unwrap().clone();
         std::thread::spawn(move || ix.warm()); // page a trimmed index back in while the user starts typing
     }
-    // open on the monitor the mouse is on, a fifth of the way down
+    // open on the monitor the mouse is on. The width comes from the settings, not from the window: that still has the
+    // width of the last time it was shown, and centring by it put a resized bar off to one side.
     let mon = app.cursor_position().ok().and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten()).or_else(|| w.primary_monitor().ok().flatten());
-    if let (Some(m), Ok(size)) = (mon, w.outer_size()) {
+    if let (Some(m), Some(core)) = (mon, app.try_state::<Arc<Core>>()) {
+        let look = core.cfg.read().unwrap().look.clone();
         let (mp, ms) = (m.position(), m.size());
-        let x = mp.x + (ms.width as i32 - size.width as i32) / 2;
-        let top = app.try_state::<Arc<Core>>().map(|c| c.cfg.read().unwrap().look.top()).unwrap_or(0.27);
-        let y = mp.y + (ms.height as f64 * top) as i32;
-        let _ = w.set_position(PhysicalPosition::new(x, y));
+        let width = (look.width() * m.scale_factor()).round() as i32;
+        let at = PhysicalPosition::new(mp.x + (ms.width as i32 - width) / 2, mp.y + (ms.height as f64 * look.top()) as i32);
+        let _ = w.set_position(at);
+        let height = w.outer_size().map_or(52, |s| s.height);
+        let _ = w.set_size(tauri::PhysicalSize::new(width as u32, height));
+        let _ = w.set_position(at); // again: arriving on a monitor with another scale resizes and shifts the window
     }
     let _ = w.show();
     let _ = w.set_focus();
@@ -683,14 +1054,24 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let cfg: Config = std::fs::read_to_string(&cfg_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let _ = std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)?); // writes defaults / fills new keys
     let history_path = data_dir.join("history.json");
+    let home_path = data_dir.join("home.json");
+    let home = std::fs::read_to_string(&home_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let clips = Arc::new(clip::Clips::default());
+    clips.set_on(cfg.clipboard);
+    clips.watch();
     let history = History::load(&std::fs::read_to_string(&history_path).unwrap_or_default());
 
+    let icons_path = data_dir.join("icons.bin");
+    icon::load_saved(&icons_path);
     let core = Arc::new(Core {
-        files: files::Files::new(data_dir.join("files.idx")),
+        files: files::Files::new(data_dir.join("files.idx"), cfg.files),
         content: Arc::new(content::Content::new(data_dir.join("content.db"), cfg.content_dirs.clone(), cfg.ocr_images, cfg.index_pdfs)),
         apps: RwLock::new(vec![]),
         history: Mutex::new(history),
         history_path,
+        home: Mutex::new(home),
+        home_path,
+        clips,
         hotkey_error: Mutex::new(None),
         update: Mutex::new(None),
         newest: Default::default(),
@@ -699,11 +1080,26 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     });
     app.manage(core.clone());
 
+    core.content.readers.store(cfg.readers(), Relaxed);
     core.files.rebuild();
     core.files.watch();
     {
         let core = core.clone();
-        std::thread::spawn(move || *core.apps.write().unwrap() = apps::load());
+        let cache = data_dir.join("apps.json");
+        std::thread::spawn(move || {
+            // last time's list first: asking Windows takes seconds
+            if let Some(a) = std::fs::read(&cache).ok().and_then(|b| serde_json::from_slice(&b).ok()) {
+                *core.apps.write().unwrap() = a;
+            }
+            apps::keep_fresh(|apps| {
+                let _ = std::fs::write(&cache, serde_json::to_vec(&apps).unwrap_or_default());
+                let targets = apps.iter().map(|a| a.target.clone()).collect();
+                *core.apps.write().unwrap() = apps;
+                if core.cfg.read().unwrap().icons {
+                    icon::prepare(icons_path.clone(), targets);
+                }
+            });
+        });
     }
     if cfg.ocr_images || cfg.index_pdfs {
         core.content.start();
@@ -766,7 +1162,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(windows)]
     if let Some(w) = app.get_webview_window("main") {
-        dark_frame(&w);
+        no_frame(&w);
     }
     #[cfg(windows)]
     {
@@ -778,7 +1174,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         std::thread::spawn(move || update_loop(app));
     }
     if std::env::args().any(|a| a == "--hidden") {
-        if let Some(w) = app.get_webview_window("main") {
+        let trim = cfg.trim_after().is_some();
+        if let Some(w) = app.get_webview_window("main").filter(|_| trim) {
             webview_memory(&w, true);
         }
         // started at login: trim once the startup rescan is done, unless the bar was opened meanwhile
@@ -788,7 +1185,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 std::thread::sleep(std::time::Duration::from_secs(5));
             }
             std::thread::sleep(std::time::Duration::from_secs(30));
-            if SHOWN.load(Relaxed) == 0 {
+            if trim && SHOWN.load(Relaxed) == 0 {
                 trim_memory();
             }
         });
@@ -833,20 +1230,24 @@ fn main() {
         // <img src="icon://localhost/<path>"> → the real shell icon of that app/file
         .register_asynchronous_uri_scheme_protocol("icon", |_ctx, req, responder| {
             let target = icon::url_decode(req.uri().path().trim_start_matches('/'));
-            std::thread::spawn(move || {
-                let res = match icon::get(&target) {
-                    Some((bytes, mime)) => tauri::http::Response::builder().header("Content-Type", mime).header("Cache-Control", "max-age=604800").body(bytes),
-                    None => tauri::http::Response::builder().status(404).body(vec![]),
+            let preview = req.uri().query() == Some("preview");
+            icon::request(target, preview, move |i| {
+                let r = tauri::http::Response::builder();
+                let res = match i {
+                    Some((bytes, mime)) => r.header("Content-Type", mime).header("Cache-Control", if preview { "max-age=60" } else { "max-age=604800" }).body(bytes.to_vec()),
+                    None => r.status(404).body(vec![]),
                 };
                 responder.respond(res.unwrap());
             });
         })
-        .invoke_handler(tauri::generate_handler![search, act, resize, hide, info, settings_get, settings_save, pick_folder, hotkey_pause, set_autostart, maintenance, frame_style, look_get, update_check, update_install])
+        .invoke_handler(tauri::generate_handler![search, act, uninstall_name, drag, dropped, resize, hide, info, settings_get, settings_save, pick_folder, hotkey_pause, set_autostart, maintenance, frame_style, look_get, update_check, update_install])
         .on_window_event(|w, e| {
             // Alt+F4 on the bar would destroy the last window and quit Seek; just hide it
             if let (WindowEvent::CloseRequested { api, .. }, "main") = (e, w.label()) {
                 api.prevent_close();
-                let _ = w.hide();
+                if let Some(w) = w.app_handle().get_webview_window("main") {
+                    hide_bar(&w);
+                }
             }
             if let (WindowEvent::Focused(false), Some(w)) = (e, w.app_handle().get_webview_window("main").filter(|_| w.label() == "main")) {
                 hide_bar(&w);
@@ -860,6 +1261,48 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quicklinks_and_snippets() {
+        let q = |key: &str, name: &str, text: &str| Quick { key: key.into(), name: name.into(), text: text.into() };
+        let yt = q("yt", "YouTube", "https://y.com/?q={query}");
+        let hit = yt.find("YT rust & go", "yt rust & go").unwrap();
+        assert_eq!((hit.kind.as_str(), hit.path.as_str()), ("web", "https://y.com/?q=rust+%26+go"));
+        assert_eq!(yt.find("yt", "yt").unwrap().path, "yt ", "completes to the keyword");
+        assert_eq!(yt.find("youtu", "youtu").unwrap().kind, "hint", "found by name");
+        assert!(yt.find("ytrust", "ytrust").is_none());
+        assert_eq!(q("m", "Mail", "https://mail.com").find("m", "m").unwrap().kind, "url");
+        assert_eq!(q("sig", "Signature", "Thanks,\nMe https://me.com").find("sig", "sig").unwrap().kind, "snip", "text with a link in it is still text");
+        let old: Config = serde_json::from_str(r#"{"hotkey":"Alt+Q"}"#).unwrap();
+        assert!(old.home && old.files && old.quicks.len() == 4, "a settings file from before still loads");
+        assert_eq!(yt.find("yt cats", "yt cats").unwrap().icon, yt.text, "keeps its logo");
+    }
+
+    #[test]
+    fn capitals_dont_matter() {
+        assert_eq!(strip("/WIFI home", "/wifi"), Some(" home"));
+        assert_eq!(strip("/Wi", "/wifi"), None);
+        assert_eq!(strip("/wifi ", "/WI"), Some("fi "));
+        assert_eq!(strip("é", "g "), None, "not cut inside a letter");
+    }
+
+    #[test]
+    fn suggestions_learn() {
+        const DAY: u64 = 86400;
+        let mut h: Home = serde_json::from_str(r#"{"pins":[],"recent":[{"path":"C:\\\\old.txt"}]}"#).unwrap();
+        assert!(h.habits(0).is_empty(), "nothing on a new or updated install");
+        let app = |n: &str| item("app", n, "", n, 0);
+        h.note(app("once"), DAY);
+        assert!(h.habits(DAY).is_empty(), "once is not a habit");
+        (0..6).for_each(|d| h.note(app("old habit"), d * DAY));
+        (0..3).for_each(|d| h.note(app("sometimes"), d * DAY));
+        let names = |h: &Home, t: u64| h.habits(t).iter().map(|i| i.title.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&h, 6 * DAY), ["old habit", "sometimes"]);
+        (0..4).for_each(|d| h.note(app("new habit"), (60 + d) * DAY));
+        assert_eq!(names(&h, 64 * DAY)[0], "new habit", "what's used now beats what was used more, months ago");
+        (0..500).for_each(|i| h.note(app(&format!("n{i}")), 65 * DAY));
+        assert!(h.used.len() <= 300 && names(&h, 65 * DAY).contains(&"new habit".to_string()), "one-offs never push out a habit");
+    }
 
     #[test]
     fn learns_per_query() {

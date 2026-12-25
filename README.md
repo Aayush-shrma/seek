@@ -28,12 +28,19 @@ It removes Seek, then asks whether to delete your data too (search index, learne
 | `chrome`, `vsc`, `report` | Apps (fuzzy, so `vsc` finds Visual Studio Code) and files/folders by name. Several words = all must match. |
 | `/img invoice total` | COntent like letters words inside images now searchable instantly |
 | `/pdf quarterly revenue` | PDFs whose **text inside** contains those words, ranked the same way |
-| `2*(3+4)`, `sqrt(2)^2` | Calculator; Enter copies the result |
+| `/clip` | Clipboard history: text you copied lately. Enter pastes it into the app you came from. Kept in memory only |
+| `/emoji fire` | Finds an emoji and pastes it |
+| `/wifi` | Wi-Fi networks: connect, disconnect, forget, or copy a saved password (Windows) |
+| `yt cats`, `gh tauri` | Quicklinks: search a site straight away. Add your own in Settings, or text snippets to paste |
+| `2*(3+4)`, `sqrt(2)^2`, `20% of 50` | Calculator; Enter copies the result |
+| `10 km in miles`, `72f to c`, `1.5 gb in mb` | Unit conversion |
 | `> ipconfig` | Runs a PowerShell command (PowerShell 7 if installed) |
 | `g rust tauri` | Web search (also always the last result) |
 | `github.com` | Opens the URL |
 | `lock`, `sleep`, `restart`, `empty recycle bin` | System commands (dangerous ones ask for a second Enter) |
 | `/` | Lists the prefix commands |
+
+Before you type anything, Seek shows what you pinned and what you use most. It starts empty and fills up as it learns your habits.
 
 Seek learns from what you pick: if you type `power` and open PowerShell, then `power` (or `pow`) shows PowerShell above PowerPoint from then on.
 
@@ -44,9 +51,13 @@ Seek learns from what you pick: if you type `power` and open PowerShell, then `p
 | Enter / click | Open |
 | Ctrl+Enter / Ctrl+click | Open containing folder |
 | Ctrl+Shift+Enter | Run as administrator (pkexec on Linux) |
-| Shift+Enter / Shift+click / right-click / → | Actions menu: open, PowerShell here, open folder, add to Quick Access, copy path, copy name, run as admin, open with…, properties, move to Recycle Bin |
+| Ctrl+K / Shift+Enter / Shift+click / right-click / → | Actions menu: open, pin, PowerShell here, open folder, add to Quick Access, copy path, copy name, run as admin, open with…, properties, uninstall, move to Recycle Bin, delete permanently |
 | Alt+1…9 | Pick the result (or action) with that number |
+| Ctrl+P | Pin or unpin the selected result |
+| Delete / Shift+Delete | Move the selected file to the Recycle Bin / delete it for good (asks first) |
 | Ctrl+C | Copy path of the selected result |
+| Drag a result out | Drops the file (a copy, the original stays) or text into another app |
+| Drop a file on the bar | Shows what you can do with it |
 | ← / Esc | Leave the actions menu; Esc again clears, then hides |
 | Tab on a `/` hint | Autocomplete the command |
 
@@ -56,6 +67,9 @@ Open Seek from its own search results (type `seek` or `settings`), from the Star
 
 - **Shortcut:** click the keys and press a new combination. If another app already owns it, Seek says so and keeps the old one.
 - **Folders to watch** for `/img` and `/pdf`: add or remove folders; removing one drops its text from the index. Game Bar's `Videos\Captures` is always included. Switch image or PDF reading off entirely.
+- **Quicklinks:** your own keywords, for websites (`{query}` is what you type after the keyword) and for text to paste.
+- **Performance:** Low (just the essentials, switch on what you want), Normal, or High (everything, always ready in memory), and a switch for every feature.
+- **Suggestions** and **clipboard history** can be switched off; switching the history off also clears it. What password managers mark as private is never recorded.
 - **Start with Windows**, **web search engine** (Google, DuckDuckGo, Bing, Brave, Perplexity, ChatGPT), number of results.
 - **Appearance:** 11 themes (or follow Windows' light/dark), any accent colour, corner shape, bar size and position, animations on/off, with a live preview.
 - **Updates:** check now, check automatically (at launch and hourly), and optionally install by itself while Seek isn't in use. The tray menu offers an update when one is found.

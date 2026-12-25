@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct App {
     pub name: String,
     pub lname: String,
@@ -90,18 +90,41 @@ fn files_with_ext(dir: &Path, exts: &[&str]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Where installers put an app's shortcut.
+#[cfg(windows)]
+fn folders() -> Vec<PathBuf> {
+    ["ProgramData", "APPDATA"].iter().filter_map(std::env::var_os).map(|p| PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs")).collect()
+}
+
+/// Load the apps now, and again shortly after one is installed or removed. Never returns.
+pub fn keep_fresh(mut got: impl FnMut(Vec<App>)) {
+    use notify::Watcher;
+    use std::time::Duration;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut w = notify::recommended_watcher(move |e: notify::Result<notify::Event>| {
+        if e.is_ok_and(|e| !e.kind.is_access()) {
+            let _ = tx.send(());
+        }
+    });
+    if let Ok(w) = &mut w {
+        folders().iter().for_each(|d| { let _ = w.watch(d, notify::RecursiveMode::Recursive); });
+    }
+    loop {
+        got(load());
+        // Store apps leave no shortcut to notice, so look once in a while too
+        match rx.recv_timeout(Duration::from_secs(6 * 3600)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(Duration::from_secs(6 * 3600)),
+            // an installer writes several files: wait until it's quiet
+            _ => while rx.recv_timeout(Duration::from_secs(5)).is_ok() {},
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn load() -> Vec<App> {
     use std::os::windows::process::CommandExt;
     let mut apps: Vec<App> = vec![];
-    let mut dirs = vec![];
-    if let Some(p) = std::env::var_os("ProgramData") {
-        dirs.push(PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-    if let Some(p) = std::env::var_os("APPDATA") {
-        dirs.push(PathBuf::from(p).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-    for d in dirs {
+    for d in folders() {
         for p in files_with_ext(&d, &["lnk", "url", "appref-ms"]) {
             let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
             let l = name.to_lowercase();
@@ -143,7 +166,7 @@ pub fn load() -> Vec<App> {
 }
 
 #[cfg(not(windows))]
-pub fn load() -> Vec<App> {
+fn folders() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = vec![];
     if let Some(d) = dirs::data_local_dir() {
         dirs.push(d.join("applications"));
@@ -153,9 +176,13 @@ pub fn load() -> Vec<App> {
     dirs.extend(xdg.split(':').map(|d| Path::new(d).join("applications")));
     dirs.push("/var/lib/flatpak/exports/share/applications".into());
     dirs.push("/var/lib/snapd/desktop/applications".into());
+    dirs
+}
 
+#[cfg(not(windows))]
+pub fn load() -> Vec<App> {
     let mut apps: Vec<App> = vec![];
-    for d in dirs {
+    for d in folders() {
         for p in files_with_ext(&d, &["desktop"]) {
             let Ok(text) = std::fs::read_to_string(&p) else { continue };
             let mut name = None;

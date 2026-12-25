@@ -12,7 +12,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -33,6 +33,8 @@ pub struct Content {
     tx: Mutex<Option<Sender<PathBuf>>>,
     /// Folders or switches changed: do a full pass as soon as the current one ends.
     rescan: AtomicBool,
+    /// How many files a full pass reads at the same time.
+    pub readers: AtomicUsize,
 }
 
 /// The folders to read, plus Game Bar's capture folder (screenshots land in Videos\Captures).
@@ -181,6 +183,7 @@ impl Content {
             watchers: Default::default(),
             tx: Default::default(),
             rescan: AtomicBool::new(false),
+            readers: AtomicUsize::new(1),
         }
     }
 
@@ -324,37 +327,35 @@ impl Content {
 
     /// Read one file if it is new or changed since last time; drop it from the index if it's gone.
     fn index_one(&self, c: &Connection, p: &Path, known: Option<i64>) -> rusqlite::Result<()> {
+        match self.wants(c, p, known)? {
+            Some((kind, mtime)) => store(c, p, kind, mtime, &read_text(p, kind)),
+            None => Ok(()),
+        }
+    }
+
+    /// (kind, modified) if the file has to be read.
+    fn wants(&self, c: &Connection, p: &Path, known: Option<i64>) -> rusqlite::Result<Option<(&'static str, i64)>> {
         let ps = p.to_string_lossy().to_string();
         let (ocr, pdf) = self.kinds();
-        let Some(kind) = kind_of(p, ocr, pdf) else { return Ok(()) };
+        let Some(kind) = kind_of(p, ocr, pdf) else { return Ok(None) };
         let md = match std::fs::metadata(p) {
             Ok(md) if md.is_file() => md,
             _ => {
                 c.execute("DELETE FROM files WHERE path=?1", [&ps])?;
                 c.execute("DELETE FROM docs WHERE path=?1", [&ps])?;
-                return Ok(());
+                return Ok(None);
             }
         };
         // huge files are slow and rarely what you want (icons are skipped by shape inside ocr_image)
         if md.len() > 60_000_000 {
-            return Ok(());
+            return Ok(None);
         }
         let mtime = mtime_of(&md);
         let known = match known {
             Some(k) => Some(k),
             None => c.query_row("SELECT mtime FROM files WHERE path=?1", [&ps], |r| r.get(0)).optional()?,
         };
-        if known == Some(mtime) {
-            return Ok(());
-        }
-        let text = if kind == "img" { ocr_image(&ps) } else { pdf_text_isolated(&ps) };
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        c.execute("DELETE FROM docs WHERE path=?1", [&ps])?;
-        c.execute("INSERT OR REPLACE INTO files(path, mtime, kind) VALUES(?1, ?2, ?3)", params![ps, mtime, kind])?;
-        if !text.is_empty() {
-            c.execute("INSERT INTO docs(path, kind, body) VALUES(?1, ?2, ?3)", params![ps, kind, text])?;
-        }
-        Ok(())
+        Ok((known != Some(mtime)).then_some((kind, mtime)))
     }
 
     /// Full sweep: newest files first, drop deleted ones. New files from the watcher jump the queue.
@@ -390,7 +391,11 @@ impl Content {
         }
         todo.sort_by_key(|(m, _)| -m); // recent screenshots are the ones people search for
         let total = todo.len();
-        for (n, (_, p)) in todo.into_iter().enumerate() {
+        let mut todo = todo.into_iter().map(|t| t.1);
+        let mut n = 0;
+        loop {
+            let some: Vec<PathBuf> = todo.by_ref().take(self.readers.load(Relaxed).max(1)).collect();
+            let Some(p) = some.first() else { break };
             if self.rescan.load(Relaxed) {
                 return Ok(()); // folders changed: start over with the new ones
             }
@@ -398,12 +403,45 @@ impl Content {
                 let _ = self.index_one(c, &fresh, None);
             }
             self.set_status(format!("Reading text: {}/{} — {}", n + 1, total, p.file_name().unwrap_or_default().to_string_lossy()));
-            self.index_one(c, &p, known.get(&*p.to_string_lossy()).copied())?;
+            n += some.len();
+            let mut read = vec![];
+            for p in &some {
+                read.extend(self.wants(c, p, known.get(&*p.to_string_lossy()).copied())?.map(|(kind, mtime)| (p, kind, mtime)));
+            }
+            // reading is the slow part and runs side by side; the database is written one at a time
+            let text: Vec<String> = match read[..] {
+                [(p, kind, _)] => vec![read_text(p, kind)],
+                _ => std::thread::scope(|s| {
+                    let t: Vec<_> = read.iter().map(|&(p, kind, _)| s.spawn(move || { low_priority_thread(); read_text(p, kind) })).collect();
+                    t.into_iter().map(|t| t.join().unwrap_or_default()).collect()
+                }),
+            };
+            for ((p, kind, mtime), text) in read.into_iter().zip(text) {
+                store(c, p, kind, mtime, &text)?;
+            }
         }
         let (i, p) = self.counts();
         self.set_status(format!("Text found in {i} images and {p} PDFs · watching for new ones"));
         Ok(())
     }
+}
+
+fn read_text(p: &Path, kind: &str) -> String {
+    let ps = p.to_string_lossy();
+    let text = if kind == "img" { ocr_image(&ps) } else { pdf_text_isolated(&ps) };
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn store(c: &Connection, p: &Path, kind: &str, mtime: i64, text: &str) -> rusqlite::Result<()> {
+    let ps = p.to_string_lossy();
+    // all or nothing: a quit in between must not mark a file as read without its text
+    let t = c.unchecked_transaction()?;
+    t.execute("DELETE FROM docs WHERE path=?1", [&ps])?;
+    t.execute("INSERT OR REPLACE INTO files(path, mtime, kind) VALUES(?1, ?2, ?3)", params![ps, mtime, kind])?;
+    if !text.is_empty() {
+        t.execute("INSERT INTO docs(path, kind, body) VALUES(?1, ?2, ?3)", params![ps, kind, text])?;
+    }
+    t.commit()
 }
 
 fn low_priority_thread() {
@@ -559,9 +597,9 @@ mod tests {
         assert_eq!(t, "NO 1 IS NO 2", "a pass keeps its own repeated words");
         let mut t = String::new();
         merge_words(&mut t, "HI");
-        merge_words(&mut t, "hi NIGGA!");
+        merge_words(&mut t, "hi THERE!");
         merge_words(&mut t, "");
-        assert_eq!(t, "HI NIGGA!");
+        assert_eq!(t, "HI THERE!");
         let mut px = vec![250, 252, 251, 255, 30, 200, 240, 255];
         ink(&mut px, 2);
         assert_eq!(px, [0, 0, 0, 255, 255, 255, 255, 255], "white text becomes ink, blue background paper");
