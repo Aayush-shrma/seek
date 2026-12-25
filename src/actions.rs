@@ -75,18 +75,14 @@ pub fn terminal(dir: &Path, cmd: Option<&str>) -> R {
         use std::os::windows::process::CommandExt;
         // PowerShell 7 if installed, else the built-in Windows PowerShell
         let ps = if std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("pwsh.exe").is_file())) { "pwsh.exe" } else { "powershell.exe" };
-        // -EncodedCommand: no quoting or `;` (a Windows Terminal separator) can break the user's command
-        let args: Vec<String> = match cmd {
-            Some(c) => vec![ps.into(), "-NoExit".into(), "-EncodedCommand".into(), ps_encode(c)],
-            None => vec![ps.into(), "-NoExit".into()],
-        };
-        let mut wt = Command::new("wt.exe");
-        wt.arg("-d").arg(dir).args(&args);
-        if wt.spawn().is_ok() {
+        // readable, never -EncodedCommand: antivirus treats hidden commands as malware
+        let args = cmd.map_or(vec!["-NoExit"], |c| vec!["-NoExit", "-Command", c]);
+        // a command skips wt.exe, which splits it at `;`; Windows still shows it in the default terminal
+        if cmd.is_none() && Command::new("wt.exe").arg("-d").arg(dir).arg(ps).args(&args).spawn().is_ok() {
             return Ok(());
         }
-        let mut c = Command::new(&args[0]);
-        c.current_dir(dir).creation_flags(0x10).args(&args[1..]); // CREATE_NEW_CONSOLE
+        let mut c = Command::new(ps);
+        c.current_dir(dir).creation_flags(0x10).args(&args); // CREATE_NEW_CONSOLE
         spawn(&mut c)
     }
     #[cfg(not(windows))]
@@ -106,21 +102,6 @@ pub fn terminal(dir: &Path, cmd: Option<&str>) -> R {
         }
         Err("no terminal emulator found (set $TERMINAL)".into())
     }
-}
-
-/// Base64 of the UTF-16LE text, as `powershell -EncodedCommand` wants it.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn ps_encode(cmd: &str) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let b: Vec<u8> = cmd.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let mut out = String::new();
-    for ch in b.chunks(3) {
-        let n = (ch[0] as u32) << 16 | (*ch.get(1).unwrap_or(&0) as u32) << 8 | *ch.get(2).unwrap_or(&0) as u32;
-        for i in 0..4 {
-            out.push(if i <= ch.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
-        }
-    }
-    out
 }
 
 pub fn terminal_at(target: &str) -> R {
@@ -411,9 +392,18 @@ mod tests {
     }
 
     #[test]
-    fn ps_encode() {
-        // [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('dir; echo "hi"'))
-        assert_eq!(super::ps_encode("dir; echo \"hi\""), "ZABpAHIAOwAgAGUAYwBoAG8AIAAiAGgAaQAiAA==");
-        assert_eq!(super::ps_encode("a"), "YQA=");
+    #[cfg(windows)]
+    #[ignore] // opens a real terminal: cargo test terminal_runs -- --ignored
+    fn terminal_runs_command_unchanged() {
+        let out = std::env::temp_dir().join("seek-term.txt");
+        let _ = std::fs::remove_file(&out);
+        super::terminal(&std::env::temp_dir(), Some("$a = \"it's; a \\\"; \"$a|é 100%\" | Out-File seek-term.txt -Encoding utf8; exit")).unwrap();
+        let t = std::time::Instant::now();
+        let got = loop {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let s = std::fs::read_to_string(&out).unwrap_or_default();
+            if s.contains('\n') || t.elapsed().as_secs() > 20 { break s; }
+        };
+        assert_eq!(got.trim_start_matches('\u{feff}').trim_end(), "it's; a \\|é 100%");
     }
 }
