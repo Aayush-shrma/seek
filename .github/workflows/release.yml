@@ -23,5 +23,6 @@ jobs:
           # fixed name, so releases/latest/download/Seek-setup.exe always points at the newest one
           Copy-Item $setup.FullName Seek-setup.exe
           gh release view $env:TAG *> $null
-          if ($LASTEXITCODE -ne 0) { gh release create $env:TAG --title "Seek $env:TAG" --generate-notes }
+          # a pre-release: Seek only offers it once it is marked latest, after a virus scan (see AGENTS.md)
+          if ($LASTEXITCODE -ne 0) { gh release create $env:TAG --title "Seek $env:TAG" --generate-notes --prerelease }
           gh release upload $env:TAG Seek-setup.exe --clobber
