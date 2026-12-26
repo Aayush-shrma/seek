@@ -515,6 +515,15 @@ fn is_icon(w: u32, h: u32) -> bool {
     h < 12 || w < 24 || (w == h && w <= 256)
 }
 
+/// A 4K screen, or a page scanned at 300 dpi. Reading a 48 MP photo at full size took 1 GB of RAM.
+const MAX_PIXELS: u64 = 3840 * 2160;
+
+/// The size to read an image at: at most `side` (the engine's limit) per side and MAX_PIXELS in all.
+fn ocr_size(w: u32, h: u32, side: u32) -> (u32, u32) {
+    let s = (side as f64 / w.max(h) as f64).min((MAX_PIXELS as f64 / (w as f64 * h as f64)).sqrt()).min(1.0);
+    (((w as f64 * s) as u32).max(1), ((h as f64 * s) as u32).max(1))
+}
+
 /// One OCR pass over BGRA pixels: 0 as is, 1 grayscale, 2 only near-white pixels as ink (captions, meme text),
 /// 3 only dark pixels as ink. Windows OCR misses outlined or colored text that the black-on-white passes catch.
 fn ink(px: &mut [u8], pass: u8) {
@@ -550,9 +559,10 @@ pub fn ocr_image(path: &str) -> String {
         if is_icon(w, h) {
             return Ok(String::new());
         }
-        // scale very large images into the engine's limit instead of skipping them
-        let s = (max as f64 / w.max(h) as f64).min(1.0);
-        let (w, h) = (((w as f64 * s) as u32).max(1), ((h as f64 * s) as u32).max(1));
+        let (w, h) = ocr_size(w, h, max);
+        // big ones one at a time, however many readers there are
+        static BIG: Mutex<()> = Mutex::new(());
+        let _one = (w as u64 * h as u64 > MAX_PIXELS / 2).then(|| BIG.lock().unwrap_or_else(|e| e.into_inner()));
         let t = BitmapTransform::new()?;
         t.SetScaledWidth(w)?;
         t.SetScaledHeight(h)?;
@@ -564,11 +574,16 @@ pub fn ocr_image(path: &str) -> String {
             .to_vec();
         let mut text = String::new();
         for pass in 0..4 {
-            let mut b = px.clone();
-            ink(&mut b, pass);
-            let dw = DataWriter::new()?;
-            dw.WriteBytes(&b)?;
-            let bmp = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(&dw.DetachBuffer()?, BitmapPixelFormat::Bgra8, w as i32, h as i32, BitmapAlphaMode::Premultiplied)?;
+            // each copy is gone before the next step needs its own
+            let buf = {
+                let mut b = px.clone();
+                ink(&mut b, pass);
+                let dw = DataWriter::new()?;
+                dw.WriteBytes(&b)?;
+                dw.DetachBuffer()?
+            };
+            let bmp = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(&buf, BitmapPixelFormat::Bgra8, w as i32, h as i32, BitmapAlphaMode::Premultiplied)?;
+            drop(buf);
             merge_words(&mut text, &engine.RecognizeAsync(&bmp)?.join()?.Text()?.to_string_lossy());
         }
         Ok(text)
@@ -594,6 +609,14 @@ mod tests {
     fn icon_shapes() {
         assert!(is_icon(32, 32) && is_icon(256, 256) && is_icon(10, 400));
         assert!(!is_icon(300, 30) && !is_icon(1920, 1080) && !is_icon(512, 512));
+    }
+
+    #[test]
+    fn ocr_sizes() {
+        assert_eq!(ocr_size(3840, 2160, 10_000), (3840, 2160), "a 4K screenshot stays sharp");
+        assert_eq!(ocr_size(1000, 20_000, 10_000), (500, 10_000));
+        let (w, h) = ocr_size(8000, 6000, 10_000);
+        assert!(w as u64 * h as u64 <= MAX_PIXELS && w > 3300 && (w as f64 / h as f64 - 8.0 / 6.0).abs() < 0.01);
     }
 
     #[test]
@@ -704,6 +727,7 @@ mod real_files {
     #[test]
     #[ignore]
     fn ocr_memory() {
+        use super::IMG_EXT;
         use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
         use windows::Win32::System::Threading::GetCurrentProcess;
         unsafe {
@@ -712,19 +736,19 @@ mod real_files {
         let mb = || unsafe {
             let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
             let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as *mut _, std::mem::size_of_val(&m) as u32);
-            m.PrivateUsage / (1 << 20)
+            (m.PrivateUsage >> 20, m.PeakPagefileUsage >> 20)
         };
-        let mut files: Vec<_> = std::fs::read_dir(std::env::var("SEEK_DIR").unwrap()).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "png")).collect();
+        let mut files: Vec<_> = std::fs::read_dir(std::env::var("SEEK_DIR").unwrap()).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| IMG_EXT.contains(&e))).collect();
         files.sort();
         files.reverse();
         let t = std::time::Instant::now();
         for (i, p) in files.iter().take(40).enumerate() {
-            let n = super::ocr_image(&p.to_string_lossy()).len();
+            let text = super::ocr_image(&p.to_string_lossy());
             if i % 5 == 0 {
-                println!("{i:3} {:4} MB private  ({n} chars)", mb());
+                println!("{i:3} {:?} MB private now/peak  ({} chars) {}", mb(), text.len(), text.chars().take(90).collect::<String>().replace('\n', " "));
             }
         }
-        println!("end {:4} MB private, {:?} for 40 images", mb(), t.elapsed());
+        println!("end {:?} MB private now/peak, {:?} for 40 images", mb(), t.elapsed());
     }
 
 }
