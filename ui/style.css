@@ -13,6 +13,10 @@ html, body { margin: 0; color: var(--text); overflow: hidden; background: transp
 /* the window is see-through: this box is the whole look of the bar */
 .box { display: flex; flex-direction: column; overflow: hidden; background: var(--bg); border: 1px solid var(--edge, rgba(127,127,127,.3)); border-radius: var(--box, 26px); transition: border-radius .2s ease, background-color .2s ease; }
 
+/* the compositor draws the background, edge and shadow behind the page (src/glass.rs) */
+.native .box { background: none; border-color: transparent; transition: none; }
+.native { --dim: var(--dim-glass) !important; --ghost: color-mix(in srgb, var(--dim-glass) 75%, transparent) !important; }
+
 .box.drop { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
 
 .bar { flex: none; position: relative; display: flex; align-items: center; height: 52px; padding: 0 18px 0 20px; border-bottom: 1px solid transparent; transition: border-color .15s ease; }
@@ -29,18 +33,16 @@ html, body { margin: 0; color: var(--text); overflow: hidden; background: transp
 #list::-webkit-scrollbar { width: 5px; }
 #list::-webkit-scrollbar-thumb { background: rgba(127,127,127,.45); border-radius: 3px; }
 
-.glider { position: absolute; top: 0; left: 0; height: 50px; opacity: 0; pointer-events: none; border-radius: var(--row, 20px); background: var(--sel); will-change: transform;
-  transition: transform .16s cubic-bezier(.2,.8,.2,1), opacity .12s ease; }
-.glider.snap { transition: none; }
+.glider { position: absolute; top: 0; left: 0; height: 50px; opacity: 0; pointer-events: none; border-radius: var(--row, 20px); background: var(--sel); will-change: transform; transition: opacity .12s ease; }
 .glider::before { content: ""; position: absolute; left: 3px; top: 17px; bottom: 17px; width: 3px; border-radius: 2px; background: var(--accent); }
 
 .row { position: relative; display: flex; align-items: center; gap: 12px; height: 50px; padding: 0 10px 0 14px; border-radius: var(--row, 20px); transition: background-color .14s ease; }
 .row:hover { background: var(--hover); }
 .row.sel, .row.sel:hover { background: transparent; }
 .row:active { background: var(--sel); transition-duration: .06s; }
-.ic { width: 28px; height: 28px; flex: none; display: grid; place-items: center; transition: transform .12s ease-out; }
-.row:active .ic { transform: scale(.92); }
-.ic { position: relative; }
+.ic { width: 28px; height: 28px; flex: none; display: grid; place-items: center; position: relative; transition: transform var(--bounce-t, .2s) var(--bounce, ease-out); }
+.row.sel .ic { transform: scale(1.1); }
+.row:active .ic { transform: scale(.86); transition: transform .08s ease-out; }
 .ic svg.logo { width: 28px; height: 28px; stroke-width: 1; }
 .ic svg.on { stroke: var(--accent); }
 .ic svg.lock { position: absolute; right: 0; bottom: 0; width: 11px; height: 11px; fill: var(--bg); stroke-width: 1.3; }
@@ -63,8 +65,9 @@ kbd { flex: none; font: 11.5px inherit; font-family: inherit; color: var(--dim);
 
 #foot { flex: none; display: flex; align-items: center; gap: 4px; height: 34px; padding: 0 8px 0 18px; font-size: 11.5px; color: var(--dim); border-top: 1px solid var(--line); }
 #foot[hidden] { display: none; }
-#foot button { flex: none; font: inherit; color: var(--dim); background: none; border: 0; border-radius: var(--r-small, 4px); padding: 4px 8px; display: flex; align-items: center; gap: 4px; }
+#foot button { flex: none; font: inherit; color: var(--dim); background: none; border: 0; border-radius: var(--r-small, 4px); padding: 4px 8px; display: flex; align-items: center; gap: 4px; position: relative; transition: transform var(--bounce-t, .2s) var(--bounce, ease-out); }
 #foot button:hover { background: var(--hover); }
+#foot button:active { transform: scale(.94); transition-duration: .06s; }
 #foot button[hidden] { display: none; }
 #foot kbd { opacity: 1; font-size: 10.5px; padding: 1px 5px; }
 #do { color: var(--text) !important; }
@@ -73,10 +76,16 @@ kbd { flex: none; font: 11.5px inherit; font-family: inherit; color: var(--dim);
 #status.err { color: var(--err); }
 
 /* ---------- motion ---------- */
-@keyframes pop { from { opacity: 0; transform: scale(.96); } to { opacity: 1; transform: none; } }
-@keyframes rise { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
-.box.enter { animation: pop .18s cubic-bezier(.16,.84,.28,1) both; }
-.row.fresh { animation: rise .16s cubic-bezier(.2,.8,.2,1) both; }
-#foot { animation: rise .15s cubic-bezier(.2,.8,.2,1); }
+@keyframes show { from { opacity: 0; } }
+@keyframes pop { from { transform: scale(.93); } }
+@keyframes rise { from { transform: translate(var(--from, 0, 12px)); } }
+/* 26px: the middle of the search field, which the glass grows from too */
+.box { transform-origin: 50% 26px; }
+.box.enter { animation: show .15s cubic-bezier(.16,1,.3,1) backwards, pop var(--pop-t) var(--pop) backwards; }
+.box.away { opacity: 0; }
+.row.fresh, .head.fresh { animation: show .15s ease-out backwards, rise var(--follow-t) var(--follow) backwards; }
+.bloom { position: absolute; inset: 0; overflow: hidden; border-radius: inherit; pointer-events: none; }
+.bloom i { position: absolute; border-radius: 50%; background: radial-gradient(closest-side, color-mix(in srgb, var(--accent) 45%, transparent), color-mix(in srgb, var(--accent) 28%, transparent) 35%, color-mix(in srgb, var(--accent) 8%, transparent) 70%, transparent); }
+#foot { animation: show .2s ease-out; }
 @media (prefers-reduced-motion: reduce) { *, *::before { animation: none !important; transition: none !important; } }
 .still *, .still *::before { animation: none !important; transition: none !important; }

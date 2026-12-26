@@ -35,7 +35,7 @@ window.SeekThemes = (() => {
     const accent = /^#[0-9a-f]{6}$/i.test(look.accent || '') ? look.accent : t.accent;
     const [box, row, r, card, small] = (SHAPES[look.shape] || SHAPES.round).map((n) => n + 'px');
     return {
-      '--bg': t.bg, '--card': mix(t.bg, ink, t.light ? 0.035 : 0.05), '--text': t.text, '--dim': t.dim, '--ghost': mix(t.dim, t.bg, 0.35),
+      '--bg': t.bg, '--dim-glass': mix(t.dim, t.text, 0.4), '--card': mix(t.bg, ink, t.light ? 0.035 : 0.05), '--text': t.text, '--dim': t.dim, '--ghost': mix(t.dim, t.bg, 0.35),
       '--line': rgba(ink, t.light ? 0.08 : 0.07), '--sel': rgba(ink, t.light ? 0.06 : 0.075), '--hover': rgba(ink, t.light ? 0.035 : 0.045),
       '--kbd': rgba(ink, t.light ? 0.06 : 0.08), '--accent': accent, '--mark': rgba(accent, t.light ? 0.25 : 0.35),
       '--err': t.light ? '#c42b1c' : '#ff8a8a', '--ok': t.light ? '#107c10' : '#6ccb5f',
@@ -49,7 +49,7 @@ window.SeekThemes = (() => {
     const t = resolve(look), v = vars(look), root = document.documentElement.style;
     for (const k in v) root.setProperty(k, v[k]);
     document.documentElement.classList.toggle('still', look.animations === false);
-    if (invoke) invoke('frame_style', { bg: t.bg, light: !!t.light, system: look.theme === 'system' }).catch(() => {});
+    if (invoke) invoke('frame_style', { bg: t.bg, light: !!t.light, system: look.theme === 'system', radius: (SHAPES[look.shape] || SHAPES.round)[0] }).catch(() => {});
   }
 
   /** Keep "system" in step with Windows' light/dark switch. */
