@@ -1,4 +1,5 @@
 const { invoke } = window.__TAURI__.core;
+const { Value, bloom } = window.SeekMotion;
 const { listen } = window.__TAURI__.event;
 
 const input = document.getElementById('q');
@@ -247,7 +248,11 @@ function render() {
   const flow = [];    // rows plus the headings between them
   const seen = new Map();
   let fresh = 0;
+  // where the rows are on screen, to let those that stay glide to their new places
+  const was = new Map(domRows.map((el) => [el, el.offsetTop + (el._y ? el._y.now()[0] : 0)]));
   const animate = domRows.length === 0 || wasMenu !== !!menu;
+  // the actions come in from the right, the results back from the left
+  list.style.setProperty('--from', menu ? '18px, 0' : wasMenu ? '-18px, 0' : '0, 12px');
   wasMenu = !!menu;
   rs.forEach((r, i) => {
     let k = menu ? `m:${r.id}` : `${r.kind}\0${r.path || r.title}`;
@@ -261,8 +266,8 @@ function render() {
     if (isNew && animate) {
       // first time this row is shown: fade/slide it in, staggered a little
       el.classList.add('fresh');
-      el.style.animationDelay = `${Math.min(fresh++, 9) * 12}ms`;
-      el.addEventListener('animationend', () => { el.classList.remove('fresh'); el.style.animationDelay = ''; }, { once: true });
+      el.style.animationDelay = `${Math.min(fresh++, 9) * 16}ms`;
+      el.addEventListener('animationend', (e) => { if (e.animationName === 'rise') { el.classList.remove('fresh'); el.style.animationDelay = ''; } });
     }
     next.set(k, el);
     els.push(el);
@@ -282,20 +287,43 @@ function render() {
   if (!rs.length) list.scrollTop = 0;
   box.classList.toggle('has-rows', rs.length > 0);
   renderGhost();
+  if (!animate) glide(was);
   paintSel(!(rs.length && (fresh === rs.length || animate)));
   if (animate) scrollToSel();
   fit();
 }
 
+// `el` moves from where it is to `x` on a spring; `css` turns the number into a transform
+function spring(el, value, x, css) {
+  const way = value.go(x, 'follow');
+  el._move?.cancel();
+  el._move = way && el.animate([{ transform: css(way.from) }, { transform: css(x) }], way);
+}
+
+function glide(was) {
+  const seen = list.scrollTop + list.clientHeight;
+  for (const [el, y] of was) {
+    if (!el.isConnected || (y > seen && el.offsetTop > seen)) continue;
+    const off = y - el.offsetTop, [now, v] = el._y ? el._y.now() : [0, 0];
+    if (Math.abs(off - now) < 0.5) continue; // its place hasn't changed
+    el._y ||= new Value();
+    Object.assign(el._y, { target: off, spring: null });
+    if (v) Object.assign(el._y, { spring: SeekMotion.SPRINGS.follow, d: 0, v, start: performance.now() }); // keep the speed
+    spring(el, el._y, 0, (y) => `translateY(${y}px)`);
+  }
+}
+
+const gliderY = new Value();
 function placeGlider(live) {
   const el = domRows[cur()];
   if (!el) { glider.style.opacity = '0'; return; }
-  if (!live) glider.classList.add('snap');
   // offsets, not getBoundingClientRect: a row still sliding in would be measured a few px too low
   glider.style.width = `${el.offsetWidth}px`;
-  glider.style.transform = `translate(${el.offsetLeft}px, ${el.offsetTop}px)`;
+  const css = (y) => `translate(${el.offsetLeft}px, ${y}px)`;
+  if (!live) gliderY.set(el.offsetTop);
+  if (gliderY.target !== el.offsetTop || !live) spring(glider, gliderY, el.offsetTop, css);
+  glider.style.transform = css(el.offsetTop);
   glider.style.opacity = '1';
-  if (!live) { void glider.offsetWidth; glider.classList.remove('snap'); }
 }
 
 function paintSel(live = true) {
@@ -341,8 +369,28 @@ function renderGhost() {
   ghost.innerHTML = rest ? `${esc(input.value)}<span>${esc(rest)}</span>` : '';
 }
 
-function fit() {
-  requestAnimationFrame(() => invoke('resize', { h: box.offsetHeight }));
+const tall = new Value(52);  // height of the glass
+let open = false, clip = null, settled = 0;
+/** Make the window as tall as the page. `now`: without moving there. */
+function fit(now = false) {
+  requestAnimationFrame(() => {
+    const h = box.offsetHeight;
+    if (!info.glass) return invoke('resize', { h, keep: false, spring: null });
+    if (h === tall.target && open && !now) return; // there, or on the way
+    const from = tall.now()[0];
+    const way = open && !now ? tall.go(h, h > from ? 'panel' : 'retreat') : (tall.set(h), null);
+    clearTimeout(settled); clip?.cancel(); clip = null;
+    const shrinks = !!way && h < from;
+    const sent = invoke('resize', { h, keep: shrinks, spring: way && { from: way.from, speed: way.speed, omega: way.omega, zeta: way.zeta } });
+    // growing: nothing shows below the edge of the glass. Shrinking: the window follows when the glass has arrived
+    if (shrinks) settled = setTimeout(() => fit(true), way.duration);
+    else if (way) {
+      const a = clip = box.animate([{ clipPath: `inset(0 0 ${h - way.from}px 0)` }, { clipPath: 'inset(0 0 0 0)' }], way);
+      a.pause(); // until the glass has set out, or the text would run ahead of it
+      const go = () => { if (clip === a) a.play(); };
+      sent.then(go, go);
+    }
+  });
 }
 
 // ---------- behaviour ----------
@@ -554,6 +602,7 @@ const DRAGS = [...FILES, 'clip', 'emoji', 'snip', 'calc', 'web', 'url'];
 let press = null, dragging = false;
 list.addEventListener('mousedown', (e) => {
   const row = e.target.closest('.row');
+  if (row) bloom(row, e);
   const it = e.button === 0 && !menu && row ? items[row._i] : null;
   press = it && DRAGS.includes(it.kind) ? { it, x: e.screenX, y: e.screenY } : null;
 });
@@ -580,7 +629,7 @@ window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(async ({ payload: d
 });
 
 // clicks in the footer; mousedown is stopped so the search box keeps the focus
-foot.addEventListener('mousedown', (e) => e.preventDefault());
+foot.addEventListener('mousedown', (e) => { e.preventDefault(); const b = e.target.closest('button'); if (b) bloom(b, e); });
 doBtn.addEventListener('click', () => (prompt ? join() : menu ? doAct(menu.sel) : activate(sel)));
 moreBtn.addEventListener('click', () => {
   if (prompt) { input.type = input.type === 'password' ? 'text' : 'password'; renderFoot(); }
@@ -595,11 +644,17 @@ function reset() {
   menu = null; armed = null;
   return run();
 }
-window.addEventListener('blur', reset);
+window.addEventListener('blur', () => {
+  open = false;
+  box.classList.add('away'); // so the next opening starts from nothing, not from a full bar
+  reset();
+});
+window.addEventListener('focus', () => box.classList.remove('away'));
 
 listen('shown', async () => {
   const ready = reset();
-  box.classList.remove('enter');
+  open = true;
+  box.classList.remove('enter', 'away');
   void box.offsetWidth; // restart the open animation
   box.classList.add('enter');
   input.focus();
@@ -611,9 +666,9 @@ listen('shown', async () => {
 
 // theme, shape and size from Settings, live
 let look = null;
-const paint = (l) => { look = l; SeekThemes.apply(l, invoke); fit(); };
+const paint = (l) => { look = l; SeekThemes.apply(l, invoke); fit(true); };
 invoke('look_get').then(paint).catch(() => {});
 listen('look', (e) => paint(e.payload));
 SeekThemes.follow(() => look, invoke);
 
-invoke('info').then((i) => { info = i; document.documentElement.classList.add(i.os); reset(); });
+invoke('info').then((i) => { info = i; document.documentElement.classList.add(i.os); document.documentElement.classList.toggle('native', i.glass); reset(); });

@@ -5,6 +5,7 @@
 
 use memchr::{memchr, memmem, memrchr};
 use notify::{event::ModifyKind, event::RenameMode, EventKind, RecursiveMode, Watcher};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 const NONE: u32 = u32::MAX;
+/// Of the cache file: this, then three u64 (bytes of names, folders, entries).
+const MAGIC: &[u8; 8] = b"SEEK3\0\0\0";
+const HEAD: usize = 32;
 /// Folder names whose contents are usually noise; matches inside them rank lower.
 const NOISE: &[&[u8]] = &[
     b"windows", b"winsxs", b"appdata", b"programdata", b"node_modules", b".git", b"$recycle.bin",
@@ -21,19 +25,23 @@ const NOISE: &[&[u8]] = &[
 ];
 
 /// Entries are identified by where their name starts in `lower`.
+/// The arrays are either built in RAM or point into the mapped cache file (`_map`), which Windows can drop from RAM
+/// and read again whenever it likes.
 #[derive(Default)]
 pub struct Index {
     /// Every name, lowercased (shortcut: ASCII only, so non-Latin names match case-sensitively).
-    lower: Vec<u8>,
+    lower: Cow<'static, [u8]>,
     /// One bit per byte of `lower`: was an ASCII capital. Rebuilds real names for display at 1/8 the cost of a copy.
-    upper: Vec<u64>,
+    upper: Cow<'static, [u64]>,
     /// Folders in the order of `lower`. Everything between two folders is a file in the first one.
-    folder: Vec<u32>,
+    folder: Cow<'static, [u32]>,
     /// The folder each folder is in, as an index into these tables.
-    parent: Vec<u32>,
+    parent: Cow<'static, [u32]>,
     /// Path penalty (depth + noise folders) of what's inside each folder, so scoring a hit never walks its parents.
-    pen: Vec<i16>,
+    pen: Cow<'static, [i16]>,
     count: usize,
+    /// What the borrowed arrays point into. Last, so it goes last; never hand out one of them as 'static.
+    _map: Option<memmap2::Mmap>,
 }
 
 /// Below this many bytes of names, starting threads costs more than it saves.
@@ -49,11 +57,11 @@ fn child_pen(parent_pen: i32, parent_lname: &[u8]) -> i32 {
 impl Index {
     /// Drop the spare capacity left by growing (up to half of each array).
     fn shrink(&mut self) {
-        self.lower.shrink_to_fit();
-        self.upper.shrink_to_fit();
-        self.folder.shrink_to_fit();
-        self.parent.shrink_to_fit();
-        self.pen.shrink_to_fit();
+        self.lower.to_mut().shrink_to_fit();
+        self.upper.to_mut().shrink_to_fit();
+        self.folder.to_mut().shrink_to_fit();
+        self.parent.to_mut().shrink_to_fit();
+        self.pen.to_mut().shrink_to_fit();
     }
 
     fn push_name(&mut self, name: &[u8]) -> u32 {
@@ -70,8 +78,8 @@ impl Index {
     /// Returns the folder's index, for its subfolders.
     fn push_folder(&mut self, name: &[u8], parent: u32) -> u32 {
         let at = self.push_name(name);
-        self.folder.push(at);
-        self.parent.push(parent);
+        self.folder.to_mut().push(at);
+        self.parent.to_mut().push(parent);
         self.push_pen();
         self.folder.len() as u32 - 1
     }
@@ -80,17 +88,18 @@ impl Index {
         let f = self.pen.len();
         let own = self.parent[f] as usize;
         let own = if own < f { self.pen[own] as i32 } else { 0 };
-        self.pen.push(child_pen(own, self.lname(self.folder[f])).min(i16::MAX as i32) as i16);
+        let pen = child_pen(own, self.lname(self.folder[f])).min(i16::MAX as i32) as i16;
+        self.pen.to_mut().push(pen);
     }
     fn push_byte(&mut self, b: u8) {
         let at = self.lower.len();
         if at / 64 >= self.upper.len() {
-            self.upper.push(0);
+            self.upper.to_mut().push(0);
         }
         if b.is_ascii_uppercase() {
-            self.upper[at / 64] |= 1 << (at % 64);
+            self.upper.to_mut()[at / 64] |= 1 << (at % 64);
         }
-        self.lower.push(b.to_ascii_lowercase());
+        self.lower.to_mut().push(b.to_ascii_lowercase());
     }
     /// Original bytes of `lower[range]`.
     fn cased(&self, r: std::ops::Range<usize>) -> Vec<u8> {
@@ -196,21 +205,65 @@ impl Index {
         touch(&self.pen);
     }
 
+    /// SEEK3: the arrays exactly as they are in RAM, the ones with the biggest items first so each one stays aligned.
+    /// Written next to `path` and then swapped in, so a crash leaves the old file or the new one. Windows can't
+    /// overwrite a mapped file, only rename it: the old one is moved aside and deleted by the next save.
     fn save(&self, path: &Path) -> std::io::Result<()> {
-        let mut w = BufWriter::new(std::fs::File::create(path)?);
-        w.write_all(b"SEEK2")?;
-        w.write_all(&(self.lower.len() as u64).to_le_bytes())?;
-        for chunk in (0..self.lower.len()).step_by(1 << 20) {
-            w.write_all(&self.cased(chunk..(chunk + (1 << 20)).min(self.lower.len())))?;
+        fn bytes<T: Copy>(v: &[T]) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
         }
-        w.write_all(&(self.folder.len() as u64).to_le_bytes())?;
-        for v in self.folder.iter().chain(&self.parent) {
-            w.write_all(&v.to_le_bytes())?;
+        let (new, old) = (path.with_extension("new"), path.with_extension("old"));
+        let mut w = BufWriter::new(std::fs::File::create(&new)?);
+        w.write_all(MAGIC)?;
+        for n in [self.lower.len(), self.folder.len(), self.count] {
+            w.write_all(&(n as u64).to_le_bytes())?;
         }
-        w.flush()
+        for part in [bytes(&self.upper), bytes(&self.folder), bytes(&self.parent), bytes(&self.pen), &self.lower] {
+            w.write_all(part)?;
+        }
+        w.into_inner()?.sync_all()?;
+        let _ = std::fs::remove_file(&old);
+        if path.exists() {
+            std::fs::rename(path, &old)?;
+        }
+        std::fs::rename(&new, path)?;
+        let _ = std::fs::remove_file(&old); // fails while the old index is still in use; next time then
+        Ok(())
+    }
+
+    /// Point into the cache file instead of reading it. None if it's another version or was cut short.
+    fn map(path: &Path) -> Option<Index> {
+        let map = unsafe { memmap2::Mmap::map(&std::fs::File::open(path).ok()?).ok()? };
+        let head = map.get(..HEAD)?;
+        if &head[..8] != MAGIC {
+            return None;
+        }
+        let n = |i: usize| usize::try_from(u64::from_le_bytes(head[i * 8..i * 8 + 8].try_into().unwrap())).ok().filter(|&n| n <= map.len());
+        let (names, folders, count) = (n(1)?, n(2)?, n(3)?);
+        let words = names.div_ceil(64);
+        if map.len() != HEAD + words * 8 + folders * 10 + names {
+            return None;
+        }
+        let mut at = HEAD;
+        fn part<T: Copy>(map: &memmap2::Mmap, at: &mut usize, n: usize) -> Cow<'static, [T]> {
+            let p = map[*at..*at + n * std::mem::size_of::<T>()].as_ptr().cast::<T>();
+            assert!(p.is_aligned());
+            *at += n * std::mem::size_of::<T>();
+            Cow::Borrowed(unsafe { std::slice::from_raw_parts(p, n) }) // lives as long as the map, kept next to it
+        }
+        let upper = part(&map, &mut at, words);
+        let folder = part(&map, &mut at, folders);
+        let parent = part(&map, &mut at, folders);
+        let pen = part(&map, &mut at, folders);
+        let lower = part(&map, &mut at, names);
+        Some(Index { lower, upper, folder, parent, pen, count, _map: Some(map) })
     }
 
     fn load(path: &Path) -> std::io::Result<Index> {
+        if let Some(ix) = Index::map(path) {
+            return Ok(ix);
+        }
+        // Seek 0.3.6 and older; the rescan at startup replaces it
         let mut r = BufReader::new(std::fs::File::open(path)?);
         let mut magic = [0u8; 5];
         r.read_exact(&mut magic)?;
@@ -241,7 +294,7 @@ impl Index {
                 *b = b.to_ascii_lowercase();
             }
         }
-        let mut ix = Index { lower: names, upper, folder, parent, pen: Vec::with_capacity(count), count: entries };
+        let mut ix = Index { lower: names.into(), upper: upper.into(), folder: folder.into(), parent: parent.into(), count: entries, ..Default::default() };
         ix.shrink();
         (0..count).for_each(|_| ix.push_pen());
         Ok(ix)
@@ -346,11 +399,11 @@ pub fn build(roots: &[PathBuf], progress: &AtomicUsize, like: Option<&Index>) ->
     let mut ix = Index::default();
     if let Some(o) = like {
         let (n, b) = (o.folder.len() + o.folder.len() / 32, o.lower.len() + o.lower.len() / 32);
-        ix.lower.reserve_exact(b);
-        ix.upper.reserve_exact(b / 64 + 1);
-        ix.folder.reserve_exact(n);
-        ix.parent.reserve_exact(n);
-        ix.pen.reserve_exact(n);
+        ix.lower.to_mut().reserve_exact(b);
+        ix.upper.to_mut().reserve_exact(b / 64 + 1);
+        ix.folder.to_mut().reserve_exact(n);
+        ix.parent.to_mut().reserve_exact(n);
+        ix.pen.to_mut().reserve_exact(n);
     }
     for root in roots {
         // jwalk yields depth-first, so an entry's parent is the latest folder one level up: a stack, not a path map
@@ -473,9 +526,11 @@ impl Files {
             let started = Instant::now();
             me.progress.store(0, Relaxed);
             let old = me.ix.read().unwrap().clone();
-            let ix = build(&me.roots, &me.progress, Some(&old));
+            let mut ix = build(&me.roots, &me.progress, Some(&old));
             drop(old);
-            let _ = ix.save(&me.cache);
+            if ix.save(&me.cache).is_ok() {
+                ix = Index::map(&me.cache).unwrap_or(ix); // the copy in RAM has done its job
+            }
             {
                 let mut now = me.ix.write().unwrap();
                 if me.on.load(Relaxed) { // could have been switched off during the scan
@@ -618,6 +673,15 @@ mod tests {
         assert_eq!(find(&back, "report").len(), 3);
         assert_eq!(back.name(long), "AbC".repeat(40), "real names survive save + load");
         assert_eq!((back.len(), &back.pen, &back.upper), (ix.len(), &ix.pen, &ix.upper));
+        assert!(back._map.is_some(), "used from the file, not copied");
+        ix.save(&f).unwrap(); // over a file that is in use
+        assert_eq!(back.name(long), "AbC".repeat(40), "the index in use doesn't notice");
+        assert_eq!(find(&Index::load(&f).unwrap(), "report").len(), 3);
+        let cut = std::env::temp_dir().join("seek-test-cut.idx");
+        std::fs::write(&cut, &std::fs::read(&f).unwrap()[..100]).unwrap();
+        assert!(Index::map(&cut).is_none(), "half a file is no index");
+        let _ = std::fs::remove_file(cut);
+        drop(back);
 
         // the old cache format: a file after a subfolder must still end up in its own folder
         let names = b"\0C:\\\0Sub\0in.txt\0Out.txt";

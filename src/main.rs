@@ -7,6 +7,8 @@ mod clip;
 mod content;
 mod emoji;
 mod files;
+#[cfg(windows)]
+mod glass;
 mod icon;
 #[cfg(windows)]
 mod uninstall;
@@ -697,13 +699,24 @@ fn dropped(window: WebviewWindow, paths: Vec<PathBuf>) -> Vec<Item> {
     paths.iter().filter(|p| p.exists()).map(|p| item(if p.is_dir() { "dir" } else { "file" }, text(p.file_name()), text(p.parent().map(|d| d.as_os_str())), p.to_string_lossy(), 0)).collect()
 }
 
+/// The page is `h` px high now. `keep`: leave the window as tall as it is, its glass is still shrinking.
 #[tauri::command]
-fn resize(window: WebviewWindow, core: State<'_, Arc<Core>>, h: f64) {
+fn resize(window: WebviewWindow, core: State<'_, Arc<Core>>, h: f64, keep: bool, spring: Option<serde_json::Value>) {
     let (width, zoom) = {
         let c = core.cfg.read().unwrap();
         (c.look.width(), c.look.zoom())
     };
-    let _ = window.set_size(LogicalSize::new(width, (h * zoom).ceil().clamp(40.0, 760.0)));
+    let h = (h * zoom).ceil().clamp(40.0, 760.0);
+    #[cfg(windows)]
+    {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        glass::height((h * scale) as f32, (zoom * scale) as f32, spring.and_then(|s| serde_json::from_value(s).ok()));
+    }
+    #[cfg(not(windows))]
+    let _ = spring;
+    if !keep {
+        let _ = window.set_size(LogicalSize::new(width, h));
+    }
 }
 
 #[tauri::command]
@@ -718,11 +731,20 @@ fn info(core: State<'_, Arc<Core>>) -> serde_json::Value {
     serde_json::json!({
         "os": std::env::consts::OS,
         "icons": core.cfg.read().unwrap().icons,
+        "glass": has_glass(),
         "files": files,
         "content": core.content.status.lock().unwrap().clone(),
         "hotkey": core.cfg.read().unwrap().hotkey,
         "hotkeyError": core.hotkey_error.lock().unwrap().clone(),
     })
+}
+
+/// Main thread only. Is the bar's background drawn by the compositor, or does the page have to do it?
+fn has_glass() -> bool {
+    #[cfg(windows)]
+    return glass::ready();
+    #[cfg(not(windows))]
+    false
 }
 
 /// The bar's window is see-through and the page draws its shape; Windows must add no corners or frame of its own.
@@ -746,12 +768,17 @@ fn hex_rgb(h: &str) -> Option<(u8, u8, u8)> {
 
 /// The window around the page follows the theme: the bar's zoom, and Settings' title bar and background (no white flash).
 #[tauri::command]
-fn frame_style(window: WebviewWindow, core: State<'_, Arc<Core>>, bg: String, light: bool, system: bool) {
+fn frame_style(window: WebviewWindow, core: State<'_, Arc<Core>>, bg: String, light: bool, system: bool, radius: f32) {
     let _ = window.set_theme(if system { None } else if light { Some(tauri::Theme::Light) } else { Some(tauri::Theme::Dark) });
     if window.label() == "main" {
         let _ = window.set_zoom(core.cfg.read().unwrap().look.zoom());
         #[cfg(windows)]
-        no_frame(&window); // a theme change can bring the frame back
+        {
+            no_frame(&window); // a theme change can bring the frame back
+            if let Some(bg) = hex_rgb(&bg) {
+                glass::style(bg, light, radius);
+            }
+        }
         return;
     }
     if let Some((r, g, b)) = hex_rgb(&bg) {
@@ -962,8 +989,13 @@ fn maintenance(core: State<'_, Arc<Core>>, what: String) -> Result<(), String> {
 
 fn hide_bar(w: &WebviewWindow) {
     let _ = w.hide();
+    #[cfg(windows)]
+    {
+        let moving = w.try_state::<Arc<Core>>().is_some_and(|c| c.cfg.read().unwrap().look.animations) && animated();
+        let _ = w.run_on_main_thread(move || glass::hide(moving));
+    }
+    webview_memory(w, true); // in every mode: it only drops caches, the page itself stays ready
     let Some(after) = w.try_state::<Arc<Core>>().and_then(|c| c.cfg.read().unwrap().trim_after()) else { return };
-    webview_memory(w, true);
     // after a while in the tray, hand Seek's RAM (mostly the file index) back to Windows; `toggle` warms it again
     let shown = SHOWN.load(Relaxed);
     let w = w.clone();
@@ -973,6 +1005,15 @@ fn hide_bar(w: &WebviewWindow) {
             trim_memory();
         }
     });
+}
+
+/// "Animation effects" in Windows' settings, what the page knows as prefers-reduced-motion.
+#[cfg(windows)]
+fn animated() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+    let mut on = 1i32;
+    let _ = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    on != 0
 }
 
 /// Times the bar was opened; a trim is skipped if the bar was opened since it was scheduled.
@@ -1026,6 +1067,11 @@ fn toggle(app: &AppHandle) {
         let height = w.outer_size().map_or(52, |s| s.height);
         let _ = w.set_size(tauri::PhysicalSize::new(width as u32, height));
         let _ = w.set_position(at); // again: arriving on a monitor with another scale resizes and shifts the window
+        #[cfg(windows)]
+        {
+            let scale = m.scale_factor();
+            glass::show(at.x, at.y, width as f32, height as f32, (look.zoom() * scale) as f32, scale as f32, look.animations && animated());
+        }
     }
     let _ = w.show();
     let _ = w.set_focus();
@@ -1172,6 +1218,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(windows)]
     if let Some(w) = app.get_webview_window("main") {
         no_frame(&w);
+        if let Ok(h) = w.hwnd() {
+            glass::init(h.0 as isize);
+        }
     }
     #[cfg(windows)]
     {
@@ -1184,7 +1233,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     }
     if std::env::args().any(|a| a == "--hidden") {
         let trim = cfg.trim_after().is_some();
-        if let Some(w) = app.get_webview_window("main").filter(|_| trim) {
+        if let Some(w) = app.get_webview_window("main") {
             webview_memory(&w, true);
         }
         // started at login: trim once the startup rescan is done, unless the bar was opened meanwhile

@@ -79,7 +79,7 @@ Open Seek from its own search results (type `seek` or `settings`), from the Star
 
 ## How it works
 
-- **File names:** every fixed drive is walked once in parallel (about a minute the first time), then kept as one packed name buffer, cached to disk, and searched with a SIMD substring scan, so search is instant. A file watcher adds and removes files live; *Rebuild file index* in the tray does a full rescan.
+- **File names:** every fixed drive is walked once in parallel (about a minute the first time), then kept as one packed name buffer in a cache file that Windows maps into memory as needed, and searched with a SIMD substring scan, so search is instant. A file watcher adds and removes files live; *Rebuild file index* in the tray does a full rescan.
 - **Images:** Windows' built-in OCR engine (no download). Each image is read four ways (as is, grayscale, white text only, dark text only) and every word any pass finds is kept, so outlined meme captions and colored text are caught. Linux uses `tesseract`, so install it (`sudo apt install tesseract-ocr`).
 - **PDFs:** text layer via `pdf-extract`, read in a child process with a 30 s timeout so a broken PDF can't stall indexing. Scanned PDFs with no text layer aren't covered yet.
 - **Text search** (`/img`, `/pdf`): a SQLite FTS5 index with the trigram tokenizer, so any part of a word matches (`ghtwat` finds `brightwater.io`); terms under 3 letters fall back to `LIKE`. `/img` or `/pdf` alone lists the newest ones.
@@ -88,6 +88,8 @@ Open Seek from its own search results (type `seek` or `settings`), from the Star
 ## Credits
 
 The `/img` and `/pdf` search design — trigram full-text index, short-term fallback, watching screenshot folders and indexing newest first — follows [gyotaku](https://github.com/xevrion/gyotaku) by [xevrion](https://github.com/xevrion), a screenshot search tool. gyotaku is GPL-3.0; Seek reimplements the ideas and contains none of its code. Seek uses Windows' own OCR engine where gyotaku runs PaddleOCR models.
+
+The glass behind the bar and the springs that move it are adapted from the MIT-licensed `compose` and `motion` crates of [Smooth](https://github.com/fursonek/smooth); see [THIRD-PARTY.md](THIRD-PARTY.md).
 
 Data lives in `%APPDATA%\dev.seek.launcher` (Windows) or `~/.local/share/dev.seek.launcher` (Linux).
 
