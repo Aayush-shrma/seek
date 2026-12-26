@@ -1028,18 +1028,53 @@ fn trim_memory() {
     }
 }
 
-/// While hidden, WebView2 may drop caches and trim its processes (~175 MB → a fraction); normal again when shown.
+/// While hidden, WebView2 drops caches, and `NAP` later the page is suspended: Windows can take its RAM, and nothing in it
+/// runs. WebView2 doesn't notice by itself that the window was hidden.
 fn webview_memory(w: &WebviewWindow, low: bool) {
     #[cfg(windows)]
+    {
+        set_awake(w, !low, false);
+        if !low {
+            return;
+        }
+        let shown = SHOWN.load(Relaxed);
+        let w = w.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(NAP); // the page empties itself for the next opening first
+            let w2 = w.clone();
+            let _ = w.run_on_main_thread(move || {
+                if SHOWN.load(Relaxed) == shown && !w2.is_visible().unwrap_or(true) {
+                    set_awake(&w2, false, true);
+                }
+            });
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (w, low);
+}
+
+#[cfg(windows)]
+const NAP: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[cfg(windows)]
+fn set_awake(w: &WebviewWindow, awake: bool, suspend: bool) {
     let _ = w.with_webview(move |wv| unsafe {
         use webview2_com::Microsoft::Web::WebView2::Win32::*;
         use windows_core::Interface;
-        if let Ok(v) = wv.controller().CoreWebView2().and_then(|c| c.cast::<ICoreWebView2_19>()) {
-            let _ = v.SetMemoryUsageTargetLevel(if low { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL });
+        let c = wv.controller();
+        let Ok(v) = c.CoreWebView2() else { return };
+        if awake {
+            let _ = v.cast::<ICoreWebView2_3>().and_then(|v| v.Resume());
+            let _ = c.SetIsVisible(true);
+        }
+        if let Ok(v) = v.cast::<ICoreWebView2_19>() {
+            let _ = v.SetMemoryUsageTargetLevel(if awake { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW });
+        }
+        if suspend {
+            let _ = c.SetIsVisible(false);
+            let _ = v.cast::<ICoreWebView2_3>().and_then(|v| v.TrySuspend(None));
         }
     });
-    #[cfg(not(windows))]
-    let _ = (w, low);
 }
 
 fn toggle(app: &AppHandle) {

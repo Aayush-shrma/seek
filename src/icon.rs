@@ -178,7 +178,7 @@ pub fn url_decode(s: &str) -> String {
 }
 
 #[cfg(windows)]
-fn load(target: &str, preview: bool) -> Icon {
+pub fn load(target: &str, preview: bool) -> Icon {
     use std::mem::size_of;
     use windows::core::HSTRING;
     use windows::Win32::Foundation::SIZE;
@@ -188,8 +188,9 @@ fn load(target: &str, preview: bool) -> Icon {
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF, SIIGBF_ICONONLY};
 
-    // drawn at 28 CSS px (32 on Large): crisp on 200% displays. A preview fills a square, so its short side counts.
-    let size = if preview { 112 } else { 64 };
+    // Drawn at 28 CSS px (32 on Large). Over 48, Windows loads each icon at 256 px and keeps it in this process for good:
+    // 46 MB for 220 apps. A preview fills a square, so its short side counts.
+    let size = if preview { 112 } else { 48 };
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let f: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(target), None).ok()?;
@@ -239,7 +240,7 @@ fn load(target: &str, preview: bool) -> Icon {
 }
 
 #[cfg(not(windows))]
-fn load(target: &str, preview: bool) -> Icon {
+pub fn load(target: &str, preview: bool) -> Icon {
     if preview {
         // shortcut: the whole picture, not a small one; read the desktop's thumbnail cache if big photos ever feel slow
         let mime = match Path::new(target).extension()?.to_str()?.to_ascii_lowercase().as_str() {

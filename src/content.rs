@@ -723,6 +723,39 @@ mod real_files {
         }
     }
 
+    /// What a new install does, over and over: does RAM settle or keep growing?
+    /// SEEK_DIR=<folder of pictures> cargo test --release soak -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn soak() {
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+        let show = |what: &str| unsafe {
+            let (mut m, mut handles) = (PROCESS_MEMORY_COUNTERS_EX::default(), 0);
+            let _ = GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as *mut _, std::mem::size_of_val(&m) as u32);
+            let _ = GetProcessHandleCount(GetCurrentProcess(), &mut handles);
+            println!("{what:<34} {:4} MB private, {handles} handles", m.PrivateUsage >> 20);
+        };
+        let pics: Vec<String> = jwalk::WalkDir::new(std::env::var("SEEK_DIR").unwrap()).into_iter().flatten().map(|e| e.path()).filter(|p| super::kind_of(p, true, false).is_some()).map(|p| p.to_string_lossy().into_owned()).take(400).collect();
+        show("start");
+        let apps = crate::apps::load();
+        show(&format!("{} apps listed", apps.len()));
+        for round in 1..=3 {
+            std::thread::spawn({ let t: Vec<_> = apps.iter().map(|a| a.target.clone()).collect(); move || t.iter().for_each(|t| drop(crate::icon::load(t, false))) }).join().unwrap();
+            show(&format!("app icons, round {round}"));
+        }
+        for round in 1..=3 {
+            std::thread::spawn({ let t = pics.clone(); move || t.iter().for_each(|t| drop(crate::icon::load(t, true))) }).join().unwrap();
+            show(&format!("{} previews, round {round}", pics.len()));
+        }
+        for round in 1..=12 {
+            std::thread::scope(|s| pics[..pics.len().min(150)].chunks(50).for_each(|c| { s.spawn(move || { super::low_priority_thread(); c.iter().for_each(|p| drop(super::ocr_image(p))) }); }));
+            show(&format!("text of 150 pictures, round {round}"));
+        }
+        let bytes: usize = pics.iter().filter_map(|p| crate::icon::load(p, true)).map(|i| i.0.len()).sum();
+        println!("a preview takes {} KB", bytes / pics.len().max(1) / 1024);
+    }
+
     /// SEEK_DIR=<folder of screenshots> cargo test --release ocr_memory -- --ignored --nocapture
     #[test]
     #[ignore]
