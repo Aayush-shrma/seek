@@ -305,14 +305,14 @@ pub fn paste(text: &str) -> R {
 
 /// E.g. Alt of Alt+2 still down: Ctrl+V would become Ctrl+Alt+V.
 #[cfg(windows)]
-fn modifier_held() -> bool {
+pub fn modifier_held() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     [VK_MENU, VK_SHIFT, VK_CONTROL, VK_LWIN, VK_RWIN].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0)
 }
 
 /// Press these keys together, then let go in reverse.
 #[cfg(windows)]
-fn press(keys: &[windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY]) {
+pub fn press(keys: &[windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY]) {
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     let key = |k: &VIRTUAL_KEY, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
@@ -320,52 +320,6 @@ fn press(keys: &[windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY]) {
     };
     let all: Vec<INPUT> = keys.iter().map(|k| key(k, false)).chain(keys.iter().rev().map(|k| key(k, true))).collect();
     unsafe { SendInput(&all, std::mem::size_of::<INPUT>() as i32) };
-}
-
-/// The question in a ChatGPT link, still encoded. None for any other link.
-fn chatgpt_question(url: &str) -> Option<String> {
-    let (_, params) = url.strip_prefix("https://chatgpt.com/")?.split_once('?')?;
-    let q = params.split('&').find_map(|p| p.strip_prefix("q="))?;
-    Some(q.split('+').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("+")).filter(|q| !q.is_empty())
-}
-
-/// What's in a text box, encoded the way `chatgpt_question` is.
-fn encode_box(text: &str) -> String {
-    url_encode(&text.split_whitespace().collect::<Vec<_>>().join(" "))
-}
-
-/// ChatGPT fills its box from the link but leaves sending to you: press Enter there once the box holds the question.
-/// Gives up after 30 s, or for good if the text was changed or sent by hand.
-pub fn send_in_chatgpt(url: &str) {
-    let Some(want) = chatgpt_question(url) else { return };
-    #[cfg(windows)]
-    std::thread::spawn(move || unsafe {
-        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
-        use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_ValuePatternId};
-        use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
-        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let Ok(ui) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else { return };
-        let ready = || {
-            let mut title = [0u16; 512];
-            let n = GetWindowTextW(GetForegroundWindow(), &mut title) as usize;
-            String::from_utf16_lossy(&title[..n]).contains("ChatGPT")
-                && ui
-                    .GetFocusedElement()
-                    .and_then(|e| e.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId))
-                    .and_then(|v| v.CurrentValue())
-                    .is_ok_and(|v| encode_box(&String::from_utf16_lossy(&v)) == want)
-        };
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while std::time::Instant::now() < end {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            if !modifier_held() && ready() {
-                return press(&[VK_RETURN]);
-            }
-        }
-    });
-    #[cfg(not(windows))]
-    let _ = want;
 }
 
 pub const SYSTEM: &[(&str, &str, bool)] = &[
@@ -433,19 +387,6 @@ pub fn url_encode(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn chatgpt_box_matches_its_link() {
-        use super::{chatgpt_question as question, encode_box, url_encode};
-        for (typed, shown) in [("hello", "hello\n"), ("what is  1+1?", "what is 1+1?"), ("naïve & co = 5%", "naïve\u{a0}& co = 5%")] {
-            assert_eq!(question(&format!("https://chatgpt.com/?q={}", url_encode(typed))), Some(encode_box(shown)));
-        }
-        assert_eq!(question("https://chatgpt.com/?hints=search&q=a+b&x=1").as_deref(), Some("a+b"));
-        assert_ne!(question("https://chatgpt.com/?q=hello"), Some(encode_box("hello there")));
-        for other in ["https://chatgpt.com/", "https://chatgpt.com/?q=", "https://chatgpt.com.evil.io/?q=a", "https://google.com/search?q=a"] {
-            assert_eq!(question(other), None, "{other}");
-        }
-    }
-
     #[test]
     fn deletes_only_what_it_should() {
         let d = std::env::temp_dir().join(format!("seek del {}", std::process::id()));

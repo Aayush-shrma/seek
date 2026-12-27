@@ -3,6 +3,7 @@
 mod actions;
 mod apps;
 mod calc;
+mod chatgpt;
 mod clip;
 mod content;
 mod emoji;
@@ -613,7 +614,7 @@ async fn act(app: AppHandle, core: State<'_, Arc<Core>>, item: Item, action: Str
         ("open", "shell") => actions::terminal(&dirs::home_dir().unwrap_or_default(), Some(p)),
         ("open", _) => {
             core.remember(&item, &q);
-            actions::open(p).map(|_| actions::send_in_chatgpt(p))
+            actions::open(p).map(|_| chatgpt::send(p))
         }
         ("admin", _) => {
             core.remember(&item, &q);
