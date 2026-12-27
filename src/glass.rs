@@ -61,12 +61,13 @@ struct Glass {
     _queue: Option<DispatcherQueueController>,
 }
 
-thread_local!(static GLASS: RefCell<Option<Glass>> = const { RefCell::new(None) });
+// Leaked, so nothing is released at exit: the compositor's threads are gone by then and releasing it crashes.
+thread_local!(static GLASS: RefCell<Option<&'static mut Glass>> = const { RefCell::new(None) });
 
 /// Does nothing if there is no glass; what goes wrong in it is never worth more than a missing effect.
 fn with(f: impl FnOnce(&mut Glass) -> Result<()>) {
     GLASS.with_borrow_mut(|g| {
-        if let Some(Err(e)) = g.as_mut().map(f) {
+        if let Some(Err(e)) = g.as_deref_mut().map(f) {
             eprintln!("glass: {e}");
         }
     });
@@ -75,7 +76,7 @@ fn with(f: impl FnOnce(&mut Glass) -> Result<()>) {
 /// Put glass behind `bar`. False: not possible here, the page draws its own background then.
 pub fn init(bar: isize) -> bool {
     match Glass::new(HWND(bar as _)) {
-        Ok(g) => GLASS.set(Some(g)),
+        Ok(g) => GLASS.set(Some(Box::leak(Box::new(g)))),
         Err(e) => eprintln!("glass: {e}"),
     }
     ready()

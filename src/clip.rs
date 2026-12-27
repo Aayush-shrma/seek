@@ -1,5 +1,6 @@
 //! `/clip`: what was copied lately. Kept in memory only, so it's gone when Seek quits and never touches the disk.
 
+use crate::lang::{f, t};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -63,8 +64,9 @@ impl Clips {
                 let lines = c.text.trim().lines().count();
                 let first: String = c.text.trim().lines().next().unwrap_or("").chars().take(200).collect();
                 let chars = c.text.chars().count();
-                let size = if lines > 1 { format!("{lines} lines · ") } else { String::new() };
-                (c.id, first, format!("{size}{chars} character{} · {}", if chars == 1 { "" } else { "s" }, ago(c.at.elapsed())))
+                let size = if lines > 1 { f("{0} lines · ", &[&lines.to_string()]) } else { String::new() };
+                let chars = if chars == 1 { t("1 character").to_string() } else { f("{0} characters", &[&chars.to_string()]) };
+                (c.id, first, format!("{size}{chars} · {}", ago(c.at.elapsed())))
             })
             .collect()
     }
@@ -133,10 +135,10 @@ fn private() -> bool {
 
 fn ago(d: Duration) -> String {
     match d.as_secs() {
-        0..=59 => "just now".into(),
-        s @ 60..=3599 => format!("{} min ago", s / 60),
-        s @ 3600..=86399 => format!("{} h ago", s / 3600),
-        s => format!("{} d ago", s / 86400),
+        0..=59 => t("just now").into(),
+        s @ 60..=3599 => f("{0} min ago", &[&(s / 60).to_string()]),
+        s @ 3600..=86399 => f("{0} h ago", &[&(s / 3600).to_string()]),
+        s => f("{0} d ago", &[&(s / 86400).to_string()]),
     }
 }
 

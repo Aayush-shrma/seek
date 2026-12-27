@@ -66,16 +66,27 @@ Seek learns from what you pick: if you type `power` and open PowerShell, then `p
 Open Seek from its own search results (type `seek` or `settings`), from the Start Menu, or from the tray icon → *Settings…*. Changes apply right away:
 
 - **Shortcut:** click the keys and press a new combination. If another app already owns it, Seek says so and keeps the old one.
+- **Language:** English or Español, or whichever Windows uses.
 - **Folders to watch** for `/img` and `/pdf`: add or remove folders; removing one drops its text from the index. Game Bar's `Videos\Captures` is always included. Switch image or PDF reading off entirely.
 - **Quicklinks:** your own keywords, for websites (`{query}` is what you type after the keyword) and for text to paste.
 - **Performance:** Low (just the essentials, switch on what you want), Normal, or High (everything, always ready in memory), and a switch for every feature.
 - **Suggestions** and **clipboard history** can be switched off; switching the history off also clears it. What password managers mark as private is never recorded.
 - **Start with Windows**, **web search engine** (Google, DuckDuckGo, Bing, Brave, Perplexity, ChatGPT), number of results.
 - **Appearance:** 11 themes (or follow Windows' light/dark), any accent colour, corner shape, bar size and position, animations on/off, with a live preview.
-- **Updates:** check now, check automatically (at launch and hourly), and optionally install by itself while Seek isn't in use. The tray menu offers an update when one is found.
+- **Updates:** check now, check automatically (at launch and hourly), and install by itself while Seek isn't in use (on by default for new installs). The tray menu offers an update when one is found.
 - **Index and data:** rebuild the file index, forget learned results, open the settings file (`config.json`).
 
 **Alt+Space is taken by Flow Launcher / PowerToys Run.** Quit them (or change their hotkey) before starting Seek, or pick another shortcut in Settings.
+
+## Translations
+
+Seek speaks English and Spanish. Corrections and new languages are welcome as a pull request:
+
+1. Copy `ui/lang/es.json` to `ui/lang/<code>.json` (`fr.json`, `de.json`…) and translate the right-hand side. Leave the English on the left, `{0}`, `<b>` and commands like `/img` as they are.
+2. Add the language to `LANGS` in `src/lang.rs`.
+3. Run `node tests/lang.js`, which finds mistakes.
+
+Anything not translated shows in English.
 
 ## How it works
 
@@ -120,7 +131,7 @@ cargo build --release
 
 On Wayland, global hotkeys can't be grabbed by apps: bind a key in your desktop's keyboard settings to run `seek --toggle`.
 
-Tests: `cargo test`
+Tests: `cargo test`, `node tests/lang.js` and `node tests/motion.js`
 
 ## License
 

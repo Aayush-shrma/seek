@@ -32,7 +32,7 @@ pub fn latest() -> Result<String, String> {
         .header("User-Agent", "seek-updater").call().map_err(|e| match e {
             ureq::Error::StatusCode(404) => "No public release found (is the GitHub repository public yet?)".to_string(),
             ureq::Error::StatusCode(403 | 429) => "GitHub is busy right now; try again later".to_string(),
-            e => format!("Couldn't reach GitHub: {e}"),
+            e => crate::lang::f("Couldn't reach GitHub: {0}", &[&e.to_string()]),
         })?;
     res.headers().get("location").and_then(|l| l.to_str().ok()).and_then(version_in).map(str::to_string).ok_or_else(|| "No release found on GitHub".to_string())
 }
@@ -55,8 +55,8 @@ pub fn install(r: &Release) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let url = format!("{RELEASES}/download/v{}/Seek-setup.exe", r.version);
     let setup = std::env::temp_dir().join(format!("Seek-setup-{}.exe", r.version));
-    let mut res = ureq::get(url).header("User-Agent", "seek-updater").call().map_err(|e| format!("Download failed: {e}"))?;
-    let bytes = res.body_mut().with_config().limit(200 << 20).read_to_vec().map_err(|e| format!("Download failed: {e}"))?;
+    let mut res = ureq::get(url).header("User-Agent", "seek-updater").call().map_err(|e| crate::lang::f("Download failed: {0}", &[&e.to_string()]))?;
+    let bytes = res.body_mut().with_config().limit(200 << 20).read_to_vec().map_err(|e| crate::lang::f("Download failed: {0}", &[&e.to_string()]))?;
     std::fs::write(&setup, bytes).map_err(|e| e.to_string())?;
     let run = |flags| std::process::Command::new(&setup).args(["/S", "/R", "/ARGS", "--hidden"]).creation_flags(flags).spawn();
     // DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB: outlive Seek even if it runs in a kill-on-close job; retry without breakaway where a job forbids it

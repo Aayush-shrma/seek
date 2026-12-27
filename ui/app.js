@@ -137,7 +137,7 @@ function actionsFor(it) {
   const win = info.os === 'windows';
   const p = it.path || '';
   const A = [];
-  const add = (id, title, sub, key, icon, confirm = false) => A.push({ id, title, sub, key, icon, confirm });
+  const add = (id, title, sub, key, icon, confirm = false) => A.push({ id, title: tr(title), sub: tr(sub), key, icon, confirm });
   if (PASTES.includes(it.kind)) {
     if (win) add('open', 'Paste', 'Into the app you came from', 'Enter', 'clip');
     add('copy', 'Copy', 'Copy it without pasting', null, 'copy');
@@ -221,7 +221,7 @@ function fillRow(el, r, i) {
     title = [...FILES, 'clip', 'emoji', 'wifi'].includes(r.kind) ? highlight(r.title) : esc(r.title);
     sub = r.kind === 'img' || r.kind === 'pdf' ? snippet(r.sub) : esc(r.sub);
   }
-  if (armed === r) { sub = esc(r.ask || 'Press Enter again to confirm'); warn = true; }
+  if (armed === r) { sub = esc(r.ask || tr('Press Enter again to confirm')); warn = true; }
   if (p.ic !== ic) { p.ic = ic; icEl.innerHTML = ic; }
   if (p.t !== title) { p.t = title; tEl.innerHTML = title; }
   const sKey = sub + (warn ? '\1' : '');
@@ -235,7 +235,7 @@ function headFor(name) {
   if (!heads[name]) {
     heads[name] = document.createElement('div');
     heads[name].className = 'head';
-    heads[name].textContent = name;
+    heads[name].textContent = tr(name);
   }
   return heads[name];
 }
@@ -344,16 +344,16 @@ function scrollToSel() {
 
 // what Enter and Ctrl+K do right now, or what went wrong
 function renderFoot() {
-  const bad = !busy && (error || info.hotkeyError) || '';
-  const msg = bad || busy || (prompt ? `Password for ${prompt.title}` : '');
+  const bad = !busy && tr(error || info.hotkeyError || '');
+  const msg = bad || busy || (prompt ? tr('Password for {0}', prompt.title) : '');
   statusEl.className = bad ? 'err' : '';
-  statusEl.textContent = msg || (menu ? `Actions for ${menu.item.title}` : '');
+  statusEl.textContent = msg || (menu ? tr('Actions for {0}', menu.item.title) : '');
   const it = items[sel];
-  const v = busy ? '' : prompt ? 'Join' : menu ? 'Run' : it ? verb(it) : '';
+  const v = tr(busy ? '' : prompt ? 'Join' : menu ? 'Run' : it ? verb(it) : '');
   doBtn.hidden = !v;
   if (doBtn._v !== v) { doBtn._v = v; doBtn.innerHTML = `${v} <kbd>↵</kbd>`; }
   moreBtn.hidden = !!busy || (!menu && !prompt && !canMenu(it));
-  const more = prompt ? (input.type === 'password' ? 'Show password' : 'Hide password') : menu ? 'Back <kbd>Esc</kbd>' : 'Actions <kbd>Ctrl</kbd><kbd>K</kbd>';
+  const more = prompt ? tr(input.type === 'password' ? 'Show password' : 'Hide password') : menu ? `${tr('Back')} <kbd>Esc</kbd>` : `${tr('Actions')} <kbd>Ctrl</kbd><kbd>K</kbd>`;
   if (moreBtn._v !== more) { moreBtn._v = more; moreBtn.innerHTML = more; }
   foot.hidden = !(msg || rows().length);
 }
@@ -434,12 +434,12 @@ async function act(item, action, q = input.value) {
   error = ''; armed = null;
   const wifi = action !== 'password' && action !== 'copy' && (item.kind === 'wifi' || item.path === 'wifi-on' || item.path === 'wifi-off');
   if (wifi) {
-    busy = { open: item.kind === 'wifi' ? `Connecting to ${item.title}…` : 'One moment…', join: `Connecting to ${item.title}…`, disconnect: 'Disconnecting…', forget: 'Forgetting…' }[action];
+    busy = { open: item.kind === 'wifi' ? tr('Connecting to {0}…', item.title) : tr('One moment…'), join: tr('Connecting to {0}…', item.title), disconnect: tr('Disconnecting…'), forget: tr('Forgetting…') }[action];
     menu = null;
     render();
   }
   let failed = '';
-  if (action === 'uninstall') { busy = `Uninstalling ${item.title}…`; renderFoot(); }
+  if (action === 'uninstall') { busy = tr('Uninstalling {0}…', item.title); renderFoot(); }
   try { await invoke('act', { item, action, q }); }
   catch (e) { failed = String(e); }
   busy = '';
@@ -472,13 +472,13 @@ setInterval(() => { if (/^\s*\/wifi\b/i.test(input.value) && !menu && !prompt &&
 function askPassword(it) {
   ++seq; // drop answers still on their way
   prompt = { ...it, back: input.value };
-  input.value = ''; input.type = 'password'; input.placeholder = `Password for ${it.title}`;
+  input.value = ''; input.type = 'password'; input.placeholder = tr('Password for {0}', it.title);
   items = []; menu = null; error = '';
   render();
 }
 function endPrompt() {
   if (!prompt) return false;
-  input.value = prompt.back; input.type = 'text'; input.placeholder = PLACEHOLDER;
+  input.value = prompt.back; input.type = 'text'; input.placeholder = tr(PLACEHOLDER);
   prompt = null;
   return true;
 }
@@ -520,7 +520,7 @@ function doAct(i) {
     if (a.id !== 'uninstall') return render();
     const m = menu; // say which program it is: an app can be part of a bigger one
     return invoke('uninstall_name', { item: m.item }).catch(() => null).then((name) => {
-      a.ask = name ? `Uninstalls ${name}. Press Enter again` : "Press Enter again to find it in Windows' list of apps";
+      a.ask = name ? tr('Uninstalls {0}. Press Enter again', name) : tr("Press Enter again to find it in Windows' list of apps");
       if (menu === m && armed === a) render();
     });
   }
@@ -671,4 +671,13 @@ invoke('look_get').then(paint).catch(() => {});
 listen('look', (e) => paint(e.payload));
 SeekThemes.follow(() => look, invoke);
 
-invoke('info').then((i) => { info = i; document.documentElement.classList.add(i.os); document.documentElement.classList.toggle('native', i.glass); reset(); });
+// the language from Settings, live
+const speak = (l) => {
+  SeekLang.set(l);
+  for (const k in heads) delete heads[k];
+  if (!prompt) input.placeholder = tr(PLACEHOLDER);
+  input.setAttribute('aria-label', tr('Search')); list.setAttribute('aria-label', tr('Results'));
+};
+listen('lang', (e) => { speak(e.payload); run(); });
+
+invoke('lang_get').then(speak).catch(() => {}).then(() => invoke('info')).then((i) => { info = i; document.documentElement.classList.add(i.os); document.documentElement.classList.toggle('native', i.glass); reset(); });

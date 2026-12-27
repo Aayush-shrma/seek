@@ -123,7 +123,7 @@ pub fn run(title: &str, target: &str) -> Result<bool, String> {
             use std::os::windows::process::CommandExt;
             let script = "$ErrorActionPreference='Stop'; $p=@(Get-AppxPackage | Where-Object PackageFamilyName -eq $env:SEEK_APP); if(!$p){exit 2}; $p | Remove-AppxPackage";
             let out = Command::new("powershell.exe").env("SEEK_APP", family).args(["-NoProfile", "-NonInteractive", "-Command", script]).creation_flags(0x0800_0000).output();
-            if out.map_err(|e| e.to_string())?.status.success() { Ok(true) } else { Err(format!("Windows wouldn't remove {title}: it may be part of Windows")) }
+            if out.map_err(|e| e.to_string())?.status.success() { Ok(true) } else { Err(crate::lang::f("Windows wouldn't remove {0}: it may be part of Windows", &[title])) }
         }
         Some(Found::Program(e)) => {
             let (exe, args) = split(&e.cmd).ok_or("Its uninstaller couldn't be read")?;
@@ -135,7 +135,7 @@ pub fn run(title: &str, target: &str) -> Result<bool, String> {
             };
             // ShellExecute: asks for administrator rights if the uninstaller wants them
             let r = unsafe { ShellExecuteW(None, PCWSTR::null(), &HSTRING::from(exe), &HSTRING::from(args), PCWSTR::null(), SW_SHOWNORMAL) };
-            if r.0 as isize > 32 { Ok(false) } else { Err(format!("Couldn't start the uninstaller of {}", e.name)) }
+            if r.0 as isize > 32 { Ok(false) } else { Err(crate::lang::f("Couldn't start the uninstaller of {0}", &[&e.name])) }
         }
         None => crate::actions::open("ms-settings:appsfeatures").map(|_| false),
     }

@@ -11,6 +11,7 @@ mod files;
 #[cfg(windows)]
 mod glass;
 mod icon;
+mod lang;
 #[cfg(windows)]
 mod uninstall;
 mod update;
@@ -18,6 +19,7 @@ mod update;
 mod wifi;
 
 use serde::{Deserialize, Serialize};
+use lang::{f, t};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -50,6 +52,8 @@ struct Config {
     icons: bool,
     /// low normal high. Settings switches the features above to match when it's picked; this is only what Seek does in the background.
     mode: String,
+    /// "system" (the language of Windows), "en" or one of `lang::LANGS`.
+    lang: String,
     quicks: Vec<Quick>,
 }
 
@@ -92,12 +96,12 @@ impl Quick {
         if let Some((key, rest)) = q.split_once(' ').filter(|_| asks) {
             if key.to_lowercase() == self.key {
                 let url = self.text.replace("{query}", &actions::url_encode(rest.trim()));
-                return Some(logo(item("web", format!("Search {} for \"{}\"", self.name, rest.trim()), self.name.clone(), url, 5000)));
+                return Some(logo(item("web", f("Search {0} for \"{1}\"", &[&self.name, rest.trim()]), self.name.clone(), url, 5000)));
             }
         }
         let score = if lq == self.key { 600 } else { apps::score(&self.name.to_lowercase(), lq).filter(|s| *s >= 95)? + 200 };
         Some(logo(if asks {
-            item("hint", &self.name, format!("Type {} and what to search for", self.key), format!("{} ", self.key), score)
+            item("hint", &self.name, f("Type {0} and what to search for", &[&self.key]), format!("{} ", self.key), score)
         } else if self.is_link() {
             item("url", &self.name, &self.text, &self.text, score)
         } else {
@@ -169,12 +173,13 @@ impl Default for Config {
             max_results: 40,
             look: Look::default(),
             auto_check_updates: true,
-            auto_install_updates: false,
+            auto_install_updates: true,
             home: true,
             clipboard: true,
             files: true,
             icons: true,
             mode: "normal".into(),
+            lang: "system".into(),
             quicks: [
                 ("yt", "YouTube", "https://www.youtube.com/results?search_query={query}"),
                 ("gh", "GitHub", "https://github.com/search?q={query}"),
@@ -345,14 +350,14 @@ impl Core {
                     (_, true) => ("Nothing copied yet", "Text you copy from now on shows up here"),
                     _ => ("No matches", ""),
                 };
-                return vec![item("info", t, s, "", 0)];
+                return vec![item("info", lang::t(t), lang::t(s), "", 0)];
             }
             return hits.into_iter().map(|(id, t, s)| item("clip", t, s, id.to_string(), 0)).collect();
         }
         if let Some(rest) = after("/emoji") {
             let hits = emoji::search(rest, max);
             if hits.is_empty() {
-                return vec![item("info", "No matches", "", "", 0)];
+                return vec![item("info", t("No matches"), "", "", 0)];
             }
             return hits.into_iter().map(|(e, name, code)| item("emoji", name, if code.is_empty() { String::new() } else { format!(":{code}:") }, e, 0)).collect();
         }
@@ -365,12 +370,12 @@ impl Core {
                 // empty query lists the newest files that contain text
                 let (images, pdfs) = { let c = self.cfg.read().unwrap(); (c.ocr_images, c.index_pdfs) };
                 if !(if kind == "img" { images } else { pdfs }) {
-                    return vec![item("info", "This is off", "Turn it on in Settings → Performance", "", 0)];
+                    return vec![item("info", t("This is off"), t("Turn it on in Settings → Performance"), "", 0)];
                 }
                 let hits = self.content.search(rest, kind, max);
-                let status = self.content.status.lock().unwrap().clone();
+                let status = self.content.status();
                 if hits.is_empty() {
-                    return vec![item("info", if rest.is_empty() { "Nothing with text indexed yet" } else { "No matches" }, status, "", 0)];
+                    return vec![item("info", if rest.is_empty() { t("Nothing with text indexed yet") } else { t("No matches") }, status, "", 0)];
                 }
                 let mut out: Vec<Item> = hits
                     .into_iter()
@@ -384,38 +389,42 @@ impl Core {
             }
         }
         if q.starts_with('/') && !q[1..].contains(['/', ' ']) {
-            return COMMANDS.iter().filter(|(c, _)| strip(c, q).is_some()).map(|(c, d)| item("hint", c.trim(), *d, *c, 0)).collect();
+            return COMMANDS.iter().filter(|(c, _)| strip(c, q).is_some()).map(|(c, d)| item("hint", c.trim(), t(d), *c, 0)).collect();
         }
         if let Some(cmd) = raw.trim_start().strip_prefix('>') {
             let cmd = cmd.trim();
-            return vec![item("shell", if cmd.is_empty() { "Type a command to run" } else { cmd }, if cfg!(windows) { "Run in PowerShell" } else { "Run in terminal" }, cmd, 0)];
+            return vec![item("shell", if cmd.is_empty() { t("Type a command to run") } else { cmd }, if cfg!(windows) { t("Run in PowerShell") } else { t("Run in terminal") }, cmd, 0)];
         }
         if let Some(w) = strip(raw.trim_start(), "g ") {
-            return vec![item("web", format!("Search the web for \"{}\"", w.trim()), web_search.clone(), format!("{}{}", web_search, actions::url_encode(w.trim())), 0)];
+            return vec![item("web", f("Search the web for \"{0}\"", &[w.trim()]), web_search.clone(), format!("{}{}", web_search, actions::url_encode(w.trim())), 0)];
         }
 
         let mut out = vec![];
         let lq = q.to_lowercase();
+        // Seek's own commands are found in English and in the language Seek is in
+        let pq = lang::plain(q);
+        let named = |name: &str| apps::score(&name.to_lowercase(), &lq).max(apps::score(&lang::plain(t(name)), &pq)).filter(|s| *s >= 95);
+        let word = |words: &str| [words, t(words)].iter().any(|w| lang::plain(w).split(' ').any(|w| w.starts_with(&pq) || pq.starts_with(w)));
         // before taking `history`: a slow file search must not hold the lock the next keystroke needs
         let file_hits = if with_files { self.files.search(q, max) } else { vec![] };
         let hist = self.history.lock().unwrap();
         if let Some(v) = calc::eval(q) {
-            out.push(item("calc", calc::fmt(v), "Enter to copy the result", calc::fmt(v), 10_000));
+            out.push(item("calc", calc::fmt(v), t("Enter to copy the result"), calc::fmt(v), 10_000));
         }
         if let Some((v, unit)) = calc::convert(q) {
-            out.push(item("calc", format!("{} {unit}", calc::fmt(v)), "Enter to copy the number", calc::fmt(v), 10_000));
+            out.push(item("calc", format!("{} {unit}", calc::fmt(v)), t("Enter to copy the number"), calc::fmt(v), 10_000));
         }
         out.extend(self.cfg.read().unwrap().quicks.iter().filter_map(|k| k.find(q, &lq)));
         for (title, cmd) in [("Clipboard history", "/clip "), ("Emoji", "/emoji "), #[cfg(windows)] ("Wi-Fi networks and passwords", "/wifi "), #[cfg(windows)] ("Wifi", "/wifi ")] {
-            if let Some(s) = apps::score(&title.to_lowercase(), &lq).filter(|s| *s >= 95 && lq.len() >= 3) {
+            if let Some(s) = named(title).filter(|_| lq.len() >= 3) {
                 if !out.iter().any(|o: &Item| o.path == cmd) {
-                    out.push(item("hint", title, format!("Same as typing {}", cmd.trim()), cmd, 150 + s));
+                    out.push(item("hint", t(title), f("Same as typing {0}", &[cmd.trim()]), cmd, 150 + s));
                 }
             }
         }
         if !q.contains(' ') && q.contains('.') && !q.ends_with('.') && (lq.starts_with("http") || q.split('.').next_back().is_some_and(|t| (2..=6).contains(&t.len()) && t.chars().all(|c| c.is_ascii_alphabetic()))) && !std::path::Path::new(q).exists() {
             let url = if lq.starts_with("http") { q.to_string() } else { format!("https://{q}") };
-            out.push(item("url", format!("Open {url}"), "Open in browser", url, 120));
+            out.push(item("url", f("Open {0}", &[&url]), t("Open in browser"), url, 120));
         }
         for a in self.apps.read().unwrap().iter() {
             if let Some(s) = a.score(&lq) {
@@ -425,15 +434,15 @@ impl Core {
             }
         }
         for (title, id, confirm) in actions::SYSTEM {
-            if let Some(s) = apps::score(&title.to_lowercase(), &lq).filter(|s| *s >= 95) {
-                out.push(Item { confirm: *confirm, ..item("sys", *title, "System command", *id, 250 + s) });
+            if let Some(s) = named(title) {
+                out.push(Item { confirm: *confirm, ..item("sys", t(title), t("System command"), *id, 250 + s) });
             }
         }
-        if "seek reindex".contains(&lq) && lq.len() >= 4 {
-            out.push(item("sys", "Seek: rebuild file index", "Rescan all drives", "reindex", 200));
+        if ["seek reindex", t("seek reindex")].iter().any(|w| w.contains(&lq)) && lq.len() >= 4 {
+            out.push(item("sys", t("Seek: rebuild file index"), t("Rescan all drives"), "reindex", 200));
         }
-        if "seek settings preferences options".split(' ').any(|w| w.starts_with(&lq) || lq.starts_with(w)) && lq.len() >= 3 {
-            out.push(item("sys", "Seek Settings", "Folders for /img and /pdf, hotkey, start at login…", "settings", 260));
+        if word("seek settings preferences options") && lq.len() >= 3 {
+            out.push(item("sys", t("Seek Settings"), t("Folders for /img and /pdf, hotkey, start at login…"), "settings", 260));
         }
         for h in file_hits {
             let p = h.path.to_string_lossy().to_string();
@@ -446,9 +455,9 @@ impl Core {
         out.sort_by_key(|i| -i.score);
         out.truncate(max);
         if with_files && self.files.building.load(Relaxed) && self.files.ix.read().unwrap().len() == 0 {
-            out.push(item("info", format!("Indexing files… {} so far", self.files.progress.load(Relaxed)), "First scan takes a minute; later starts are instant", "", 0));
+            out.push(item("info", f("Indexing files… {0} so far", &[&self.files.progress.load(Relaxed).to_string()]), t("First scan takes a minute; later starts are instant"), "", 0));
         }
-        out.push(item("web", format!("Search the web for \"{q}\""), "Web search", format!("{}{}", web_search, actions::url_encode(q)), -100_000));
+        out.push(item("web", f("Search the web for \"{0}\"", &[q]), t("Web search"), format!("{}{}", web_search, actions::url_encode(q)), -100_000));
         out
     }
 
@@ -520,12 +529,12 @@ fn saved(i: &Item) -> Item {
 
 #[cfg(windows)]
 fn wifi_items(q: &str) -> Vec<Item> {
-    let ctl = |title: &str, sub: &str, id: &str| Item { group: "Wi-Fi".into(), ..item("sys", title, sub, id, 0) };
+    let ctl = |title: &str, sub: &str, id: &str| Item { group: "Wi-Fi".into(), ..item("sys", t(title), t(sub), id, 0) };
     let settings = || ctl("Wi-Fi settings", "Open them in Windows", "wifi-settings");
     let q = q.to_lowercase();
     let mut out = vec![];
     let nets = match wifi::list() {
-        wifi::State::NoAdapter => return vec![item("info", "No Wi-Fi adapter found", "It may be switched off in Windows", "", 0), settings()],
+        wifi::State::NoAdapter => return vec![item("info", t("No Wi-Fi adapter found"), t("It may be switched off in Windows"), "", 0), settings()],
         wifi::State::Off => return vec![ctl("Turn Wi-Fi on", "It's off right now", "wifi-on"), settings()],
         wifi::State::NoLocation(l) => {
             out.push(ctl("Show nearby networks", "Windows hides them until location access is on: open that setting", "location-settings"));
@@ -536,12 +545,11 @@ fn wifi_items(q: &str) -> Vec<Item> {
     out.extend(nets.into_iter().filter(|n| q.split_whitespace().all(|w| n.ssid.to_lowercase().contains(w))).map(|n| {
         let saved = n.profile.is_some();
         let group = if n.connected { "Connected" } else if n.signal.is_some() { "In range" } else if saved { "Saved" } else { "Other" };
-        let lock = if n.secure { "Secured" } else { "Open, no password" };
         let sub = match n.signal {
-            _ if n.connected => "Connected".to_string(),
-            Some(s) if saved => format!("Saved · signal {s}%"),
-            Some(s) => format!("{lock} · signal {s}%"),
-            None => "Out of range · password saved".into(),
+            _ if n.connected => t("Connected").to_string(),
+            Some(s) if saved => f("Saved · signal {0}%", &[&s.to_string()]),
+            Some(s) => f(if n.secure { "Secured · signal {0}%" } else { "Open, no password · signal {0}%" }, &[&s.to_string()]),
+            None => t("Out of range · password saved").into(),
         };
         // bars 0-4, then flags
         let icon = format!("{}{}{}{}", n.signal.map_or(if n.connected { 4 } else { 0 }, |s| (s + 24) / 25), if n.secure { " secure" } else { "" }, if saved { " saved" } else { "" }, if n.connected { " on" } else { "" });
@@ -551,7 +559,7 @@ fn wifi_items(q: &str) -> Vec<Item> {
         out.push(ctl("Turn Wi-Fi off", "", "wifi-off"));
         out.push(settings());
     } else if out.is_empty() {
-        out.push(item("info", "No matches", "", "", 0));
+        out.push(item("info", t("No matches"), "", "", 0));
     }
     out
 }
@@ -734,7 +742,7 @@ fn info(core: State<'_, Arc<Core>>) -> serde_json::Value {
         "icons": core.cfg.read().unwrap().icons,
         "glass": has_glass(),
         "files": files,
-        "content": core.content.status.lock().unwrap().clone(),
+        "content": core.content.status(),
         "hotkey": core.cfg.read().unwrap().hotkey,
         "hotkeyError": core.hotkey_error.lock().unwrap().clone(),
     })
@@ -798,19 +806,36 @@ fn look_get(core: State<'_, Arc<Core>>) -> Look {
     core.cfg.read().unwrap().look.clone()
 }
 
+#[tauri::command]
+fn lang_get() -> serde_json::Value {
+    lang::page()
+}
+
 /// Check GitHub for a newer Seek. Remembers it for the tray and for auto-install.
 fn check_update(app: &AppHandle) -> Result<Option<update::Release>, String> {
     let version = update::latest()?;
     let newer = update::is_newer(&version, env!("CARGO_PKG_VERSION")).then(|| update::Release { notes: update::notes(&version), version });
     *app.state::<Arc<Core>>().update.lock().unwrap() = newer.clone();
-    if let (Some(r), Some(item)) = (&newer, app.try_state::<UpdateItem>()) {
-        let _ = item.0.set_text(format!("Install update {}…", r.version));
-    }
+    tray_texts(app);
     Ok(newer)
 }
 
-/// The tray's update entry, renamed when an update is found.
-struct UpdateItem(MenuItem<tauri::Wry>);
+/// The tray menu's entries and their English texts; `update` is renamed when an update is found.
+struct Tray {
+    items: Vec<(MenuItem<tauri::Wry>, &'static str)>,
+    autostart: CheckMenuItem<tauri::Wry>,
+    update: MenuItem<tauri::Wry>,
+}
+
+fn tray_texts(app: &AppHandle) {
+    let Some(tray) = app.try_state::<Tray>() else { return };
+    for (i, text) in &tray.items {
+        let _ = i.set_text(t(text));
+    }
+    let _ = tray.autostart.set_text(t("Start at login"));
+    let found = app.state::<Arc<Core>>().update.lock().unwrap().as_ref().map(|r| r.version.clone());
+    let _ = tray.update.set_text(found.map_or(t("Check for updates…").to_string(), |v| f("Install update {0}…", &[&v])));
+}
 
 #[tauri::command]
 async fn update_check(app: AppHandle) -> serde_json::Value {
@@ -871,7 +896,7 @@ fn open_settings_at(app: &AppHandle, section: &str) {
     let app = app.clone();
     std::thread::spawn(move || {
         let w = tauri::WebviewWindowBuilder::new(&app, "settings", tauri::WebviewUrl::App(url.into()))
-            .title("Seek Settings")
+            .title(t("Seek Settings"))
             .inner_size(940.0, 700.0)
             .min_inner_size(640.0, 480.0)
             .center()
@@ -887,10 +912,10 @@ fn open_settings_at(app: &AppHandle, section: &str) {
 
 /// Make `hotkey` the global shortcut, replacing the current one.
 fn set_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
-    let s: Shortcut = hotkey.parse().map_err(|e| format!("\"{hotkey}\" isn't a valid shortcut: {e}"))?;
+    let s = hotkey.parse::<Shortcut>().map_err(|e| f("\"{0}\" isn't a valid shortcut: {1}", &[hotkey, &e.to_string()]))?;
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
-    gs.register(s).map_err(|e| format!("{hotkey} is taken by another app (Flow Launcher, PowerToys…?): {e}"))
+    gs.register(s).map_err(|e| f("{0} is taken by another app (Flow Launcher, PowerToys…?): {1}", &[hotkey, &e.to_string()]))
 }
 
 #[tauri::command]
@@ -903,7 +928,8 @@ fn settings_get(app: AppHandle, core: State<'_, Arc<Core>>) -> serde_json::Value
         "indexingFiles": core.files.building.load(Relaxed),
         "images": img,
         "pdfs": pdf,
-        "content": core.content.status.lock().unwrap().clone(),
+        "content": core.content.status(),
+        "contentBusy": core.content.status.lock().unwrap().0.starts_with("Reading"),
         "hotkeyError": core.hotkey_error.lock().unwrap().clone(),
         "version": env!("CARGO_PKG_VERSION"),
         "suggested": core.home.lock().unwrap().used.len(),
@@ -929,7 +955,7 @@ fn settings_save(app: AppHandle, core: State<'_, Arc<Core>>, cfg: Config) -> Res
         if cfg.hotkey != old.hotkey {
             let _ = set_hotkey(&app, &old.hotkey);
         }
-        return Err(format!("Couldn't save the settings: {e}"));
+        return Err(f("Couldn't save the settings: {0}", &[&e]));
     }
     if cfg.content_dirs != old.content_dirs || cfg.ocr_images != old.ocr_images || cfg.index_pdfs != old.index_pdfs {
         core.content.configure(cfg.content_dirs.clone(), cfg.ocr_images, cfg.index_pdfs);
@@ -942,13 +968,21 @@ fn settings_save(app: AppHandle, core: State<'_, Arc<Core>>, cfg: Config) -> Res
     if look_changed {
         let _ = app.emit("look", &cfg.look);
     }
+    if cfg.lang != old.lang {
+        lang::set(&cfg.lang);
+        tray_texts(&app);
+        if let Some(w) = app.get_webview_window("settings") {
+            let _ = w.set_title(t("Seek Settings"));
+        }
+        let _ = app.emit("lang", lang::page());
+    }
     Ok(())
 }
 
 #[tauri::command]
 async fn pick_folder(window: WebviewWindow) -> Option<String> {
     use tauri_plugin_dialog::DialogExt;
-    window.dialog().file().set_title("Add a folder for /img and /pdf").set_parent(&window).blocking_pick_folder().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
+    window.dialog().file().set_title(t("Add a folder for /img and /pdf")).set_parent(&window).blocking_pick_folder().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
 }
 
 /// While the user records a new shortcut, the current one must not fire (and toggle the bar).
@@ -1143,6 +1177,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let _ = app.autolaunch().enable();
     }
     let cfg: Config = std::fs::read_to_string(&cfg_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    lang::set(&cfg.lang);
     let _ = std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)?); // writes defaults / fills new keys
     let history_path = data_dir.join("history.json");
     let home_path = data_dir.join("home.json");
@@ -1200,19 +1235,24 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         *core.hotkey_error.lock().unwrap() = Some(e);
     }
 
-    let show = MenuItem::with_id(app, "show", "Show Seek", true, None::<&str>)?;
-    let reindex = MenuItem::with_id(app, "reindex", "Rebuild file index", true, None::<&str>)?;
-    let settings = MenuItem::with_id(app, "settings", "Settings…", true, None::<&str>)?;
-    let auto = CheckMenuItem::with_id(app, "autostart", "Start at login", true, app.autolaunch().is_enabled().unwrap_or(false), None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, "show", "", true, None::<&str>)?;
+    let reindex = MenuItem::with_id(app, "reindex", "", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", "", true, None::<&str>)?;
+    let auto = CheckMenuItem::with_id(app, "autostart", "", true, app.autolaunch().is_enabled().unwrap_or(false), None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "", true, None::<&str>)?;
     // the installer puts its uninstaller next to seek.exe; a build run from source has none
     let uninstaller = std::env::current_exe()?.with_file_name("uninstall.exe");
-    let uninstall = MenuItem::with_id(app, "uninstall", "Uninstall Seek…", uninstaller.is_file(), None::<&str>)?;
-    let updates = MenuItem::with_id(app, "update", "Check for updates…", true, None::<&str>)?;
-    app.manage(UpdateItem(updates.clone()));
+    let uninstall = MenuItem::with_id(app, "uninstall", "", uninstaller.is_file(), None::<&str>)?;
+    let updates = MenuItem::with_id(app, "update", "", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&show, &reindex, &settings, &auto, &updates, &sep, &uninstall, &quit])?;
     let auto2 = auto.clone();
+    app.manage(Tray {
+        items: vec![(show, "Show Seek"), (reindex, "Rebuild file index"), (settings, "Settings…"), (uninstall, "Uninstall Seek…"), (quit, "Quit")],
+        autostart: auto,
+        update: updates,
+    });
+    tray_texts(app.handle());
     TrayIconBuilder::with_id("seek")
         .icon(app.default_window_icon().cloned().ok_or("no icon")?)
         .tooltip("Seek")
@@ -1334,7 +1374,7 @@ fn main() {
                 responder.respond(res.unwrap());
             });
         })
-        .invoke_handler(tauri::generate_handler![search, act, uninstall_name, drag, dropped, resize, hide, info, settings_get, settings_save, pick_folder, hotkey_pause, set_autostart, maintenance, frame_style, look_get, update_check, update_install])
+        .invoke_handler(tauri::generate_handler![search, act, uninstall_name, drag, dropped, resize, hide, info, settings_get, settings_save, pick_folder, hotkey_pause, set_autostart, maintenance, frame_style, look_get, lang_get, update_check, update_install])
         .on_window_event(|w, e| {
             // Alt+F4 on the bar would destroy the last window and quit Seek; just hide it
             if let (WindowEvent::CloseRequested { api, .. }, "main") = (e, w.label()) {

@@ -25,7 +25,8 @@ pub struct Content {
     db: PathBuf,
     search_conn: Mutex<Option<Connection>>,
     roots: RwLock<Vec<PathBuf>>,
-    pub status: Mutex<String>,
+    /// The English text and what fills its {0}, {1}…: translated when it's shown.
+    pub status: Mutex<(&'static str, Vec<String>)>,
     ocr: AtomicBool,
     pdf: AtomicBool,
     watchers: Mutex<Vec<notify::RecommendedWatcher>>,
@@ -177,7 +178,7 @@ impl Content {
             search_conn: Mutex::new(open_db(&db).ok()),
             db,
             roots: RwLock::new(with_captures(roots)),
-            status: Mutex::new("Reading text in images and PDFs…".into()),
+            status: Mutex::new(("Reading text in images and PDFs…", vec![])),
             ocr: AtomicBool::new(ocr),
             pdf: AtomicBool::new(pdf),
             watchers: Default::default(),
@@ -252,8 +253,13 @@ impl Content {
         (n("img"), n("pdf"))
     }
 
-    fn set_status(&self, s: String) {
-        *self.status.lock().unwrap() = s;
+    fn set_status(&self, s: &'static str, args: &[&dyn ToString]) {
+        *self.status.lock().unwrap() = (s, args.iter().map(|a| a.to_string()).collect());
+    }
+
+    pub fn status(&self) -> String {
+        let s = self.status.lock().unwrap();
+        crate::lang::f(s.0, &s.1.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
     /// Watch the folders and run the indexer in the background.
@@ -291,13 +297,13 @@ impl Content {
     fn run(&self, rx: Receiver<PathBuf>) {
         low_priority_thread();
         let Ok(c) = open_db(&self.db) else {
-            self.set_status("Content index could not open its database".into());
+            self.set_status("Content index could not open its database", &[]);
             return;
         };
         loop {
             self.rescan.store(false, Relaxed);
             if let Err(e) = self.pass(&c, &rx) {
-                self.set_status(format!("Content index error: {e}"));
+                self.set_status("Content index error: {0}", &[&e]);
             }
             if self.rescan.load(Relaxed) {
                 continue; // settings changed during that pass
@@ -328,7 +334,7 @@ impl Content {
             let _ = self.index_one(c, &p, None);
         }
         let (i, p) = self.counts();
-        self.set_status(format!("Text found in {i} images and {p} PDFs · watching for new ones"));
+        self.set_status("Text found in {0} images and {1} PDFs · watching for new ones", &[&i, &p]);
     }
 
     /// Read one file if it is new or changed since last time; drop it from the index if it's gone.
@@ -409,7 +415,7 @@ impl Content {
             for fresh in rx.try_iter().filter(|p| !p.as_os_str().is_empty()).collect::<HashSet<_>>() {
                 let _ = self.index_one(c, &fresh, None);
             }
-            self.set_status(format!("Reading text: {}/{} — {}", n + 1, total, p.file_name().unwrap_or_default().to_string_lossy()));
+            self.set_status("Reading text: {0}/{1} — {2}", &[&(n + 1), &total, &p.file_name().unwrap_or_default().to_string_lossy()]);
             n += some.len();
             let mut read = vec![];
             for p in &some {
@@ -428,7 +434,7 @@ impl Content {
             }
         }
         let (i, p) = self.counts();
-        self.set_status(format!("Text found in {i} images and {p} PDFs · watching for new ones"));
+        self.set_status("Text found in {0} images and {1} PDFs · watching for new ones", &[&i, &p]);
         Ok(())
     }
 }

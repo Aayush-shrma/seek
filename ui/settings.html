@@ -187,6 +187,13 @@
           <button class="keys" id="hk" aria-label="Change the shortcut"></button>
         </div>
       </div>
+      <h2>Language</h2>
+      <div class="card">
+        <div class="row" data-k="language idioma english español spanish translation">
+          <div class="text"><div>Language</div><div class="sub">System follows the language of Windows. Commands like /img stay the same.</div></div>
+          <select id="lang" aria-label="Language"><option value="system">System</option><option value="en">English</option></select>
+        </div>
+      </div>
       <h2>Search</h2>
       <div class="card">
         <div class="row" data-k="web search engine google duckduckgo bing brave perplexity chatgpt">
@@ -387,6 +394,7 @@
 
   <div id="toast" role="status" aria-live="polite"></div>
 
+  <script src="lang.js"></script>
   <script src="themes.js"></script>
   <script src="motion.js"></script>
   <script src="logos.js"></script>
@@ -400,7 +408,7 @@
     let toastTimer;
     function toast(msg, err = false) {
       const t = $('toast');
-      t.textContent = msg; t.className = err ? 'on err' : 'on';
+      t.textContent = tr(msg); t.className = err ? 'on err' : 'on';
       clearTimeout(toastTimer); toastTimer = setTimeout(() => (t.className = ''), 2400);
     }
     async function save(patch, msg = 'Saved') {
@@ -437,8 +445,8 @@
       b.innerHTML = `<span class="lv">${[7, 11, 16].map((h, i) => `<i style="height:${h}px" class="${i <= n ? 'f' : ''}"></i>`).join('')}</span><b>${name}</b><small>${sub}</small>`;
       b.onclick = async () => {
         const next = ALL.reduce((c, k) => withFlag(c, k, on.includes(k)), { ...cfg, mode: id });
-        const clip = next.clipboard !== cfg.clipboard ? ` · clipboard history is ${next.clipboard ? 'on' : 'off'}` : '';
-        await save(next, `${name} mode${clip}`);
+        const clip = next.clipboard !== cfg.clipboard ? tr(next.clipboard ? ' · clipboard history is on' : ' · clipboard history is off') : '';
+        await save(next, tr('{0} mode', tr(name)) + clip);
         paintFlags();
       };
       $('modes').appendChild(b);
@@ -462,7 +470,7 @@
       document.querySelectorAll('.page').forEach((page) => {
         let any = false;
         page.querySelectorAll('.card').forEach((card) => {
-          const own = (card.dataset.k || '').includes(q);
+          const own = !!card.dataset.k && (card.dataset.k + ' ' + (card.previousElementSibling?.textContent || '')).toLowerCase().includes(q);
           let hit = own;
           card.querySelectorAll('.row').forEach((r) => {
             const m = own || ((r.dataset.k || '') + ' ' + r.textContent).toLowerCase().includes(q);
@@ -479,6 +487,7 @@
     // ---------- general ----------
     const showKeys = (combo) => ($('hk').innerHTML = combo.split('+').map((k) => `<kbd>${k === 'Super' ? (win ? 'Win' : 'Super') : k}</kbd>`).join(''));
     $('web').onchange = (e) => save({ web_search: e.target.value });
+    $('lang').onchange = async (e) => { if (await save({ lang: e.target.value })) { location.hash = 'general'; location.reload(); } };
     $('max').onchange = (e) => save({ max_results: Number(e.target.value) });
     $('clearClips').onclick = () => invoke('maintenance', { what: 'clear_clips' }).then(() => toast('Clipboard history cleared'));
     $('autostart').onchange = async (e) => {
@@ -497,7 +506,7 @@
       recording = true;
       await invoke('hotkey_pause', { on: true });
       $('hk').classList.add('rec');
-      $('hk').innerHTML = '<span class="wait">Press keys…</span>';
+      $('hk').innerHTML = `<span class="wait">${tr('Press keys…')}</span>`;
     };
     $('hk').onblur = () => recording && stopRecording();
     const MODS = { Control: 1, Alt: 1, Shift: 1, Meta: 1 };
@@ -508,12 +517,12 @@
       if (MODS[e.key]) { $('hk').innerHTML = mods.map((m) => `<kbd>${m === 'Super' && win ? 'Win' : m}</kbd>`).join('') + '<span class="wait">+ …</span>'; return; }
       if (e.key === 'Escape' && !mods.length) return stopRecording();
       const key = e.code.replace(/^Key/, '').replace(/^Digit/, '');
-      if (!mods.length && !/^F\d+$/.test(key)) { $('hk').innerHTML = '<span class="wait">Add Ctrl, Alt, Shift or Win</span>'; return; }
+      if (!mods.length && !/^F\d+$/.test(key)) { $('hk').innerHTML = `<span class="wait">${tr('Add Ctrl, Alt, Shift or Win')}</span>`; return; }
       const combo = [...mods, key].join('+');
       recording = false;
       $('hk').classList.remove('rec');
       showKeys(combo);
-      if (await save({ hotkey: combo }, `Seek now opens with ${combo.replace('Super', win ? 'Win' : 'Super')}`)) { $('hkSub').textContent = 'Click the keys, then press the shortcut you want. Esc cancels.'; $('hkSub').className = 'sub'; }
+      if (await save({ hotkey: combo }, tr('Seek now opens with {0}', combo.replace('Super', win ? 'Win' : 'Super')))) { $('hkSub').textContent = tr('Click the keys, then press the shortcut you want. Esc cancels.'); $('hkSub').className = 'sub'; }
       else showKeys(cfg.hotkey);
       invoke('hotkey_pause', { on: false }).catch(() => {});
     }, true);
@@ -558,7 +567,7 @@
         acc.appendChild(b);
       };
       add('acc auto', '', 'The theme\'s own accent');
-      ACCENTS.forEach((c) => add('acc', c, 'Accent ' + c));
+      ACCENTS.forEach((c) => add('acc', c, tr('Accent {0}', c)));
       const pick = document.createElement('input');
       pick.type = 'color'; pick.title = 'Any colour'; pick.setAttribute('aria-label', 'Custom accent colour');
       pick.oninput = (e) => { const look = { ...cfg.look, accent: e.target.value }; SeekThemes.apply(look); paintLook(look); };
@@ -596,12 +605,12 @@
       const done = quicks.filter((k) => k.key && k.text.trim()).map((k) => ({ key: k.key, name: k.name.trim() || k.key, text: k.text.trim() }));
       const keys = done.map((k) => k.key);
       const twice = keys.find((k, i) => keys.indexOf(k) !== i);
-      if (twice) { toast(`"${twice}" is used twice`, true); return false; }
+      if (twice) { toast(tr('"{0}" is used twice', twice), true); return false; }
       return JSON.stringify(done) === JSON.stringify(cfg.quicks) || save({ quicks: done }, msg);
     }
     function renderQuicks() {
       const box = $('quicks');
-      box.innerHTML = quicks.length ? '' : '<div class="empty">None yet. Pick a site below, or make your own.</div>';
+      box.innerHTML = quicks.length ? '' : `<div class="empty">${tr('None yet. Pick a site below, or make your own.')}</div>`;
       quicks.forEach((k) => {
         const item = document.createElement('div');
         item.className = 'item';
@@ -609,8 +618,8 @@
         row.className = 'quick';
         const paint = () => {
           row.innerHTML = badge(k.text) + '<div class="text"><div></div><div class="sub"></div></div><kbd></kbd>';
-          row.querySelector('.text div').textContent = k.name || (k.text ? k.key : 'New quicklink');
-          row.querySelector('.sub').textContent = !k.text ? 'Fill this in' : !isLink(k.text) ? `Pastes: ${k.text}` : k.text.includes('{query}') ? `Type ${k.key || '…'} and a search` : `Opens ${k.text}`;
+          row.querySelector('.text div').textContent = k.name || (k.text ? k.key : tr('New quicklink'));
+          row.querySelector('.sub').textContent = !k.text ? tr('Fill this in') : !isLink(k.text) ? tr('Pastes: {0}', k.text) : k.text.includes('{query}') ? tr('Type {0} and a search', k.key || '…') : tr('Opens {0}', k.text);
           row.querySelector('kbd').textContent = k.key; row.querySelector('kbd').hidden = !k.key;
         };
         paint();
@@ -621,6 +630,7 @@
           const f = document.createElement('div');
           f.className = 'edit';
           f.innerHTML = '<label><span>Keyword</span><input data-f="key" placeholder="yt" spellcheck="false" maxlength="20" /></label><label><span>Name</span><input data-f="name" placeholder="YouTube" spellcheck="false" /></label><label><span>Link or text</span><textarea data-f="text" placeholder="https://site.com/search?q={query}&#10;or any text to paste" spellcheck="false"></textarea></label><div class="end"><button class="primary">Done</button><button>Delete</button></div>';
+          SeekLang.dom(f);
           f.querySelectorAll('[data-f]').forEach((el) => {
             el.value = k[el.dataset.f];
             el.oninput = () => { k[el.dataset.f] = el.value; paint(); };
@@ -643,7 +653,7 @@
       box.innerHTML = '';
       const add = (html, on) => { const b = document.createElement('button'); b.className = 'site'; b.innerHTML = html; b.onclick = on; box.appendChild(b); };
       const start = (k) => { quicks.push(k); editing = k.text ? null : k; renderQuicks(); };
-      add('<span class="badge"><svg class="txt" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span><span>Your own<small>Link or text</small></span>', () => {
+      add('<span class="badge"><svg class="txt" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></span><span>' + tr('Your own') + '<small>' + tr('Link or text') + '</small></span>', () => {
         start({ key: '', name: '', text: '' });
         const f = $('quicks').querySelector('.edit input');
         f.scrollIntoView({ block: 'center' }); f.focus();
@@ -651,7 +661,7 @@
       const host = (u) => u.replace(/[?{].*/, '');
       SITES.filter((s) => !quicks.some((k) => host(k.text) === host(s[2]))).forEach(([key, name, text]) => {
         const free = quicks.some((k) => k.key === key) ? name.toLowerCase().replace(/\s/g, '') : key;
-        add(badge(text) + `<span>${name}<small>${free}</small></span>`, () => { start({ key: free, name, text }); saveQuicks(`Added: type ${free}`); });
+        add(badge(text) + `<span>${name}<small>${free}</small></span>`, () => { start({ key: free, name, text }); saveQuicks(tr('Added: type {0}', free)); });
       });
     }
 
@@ -660,11 +670,11 @@
     function renderFolders() {
       const box = $('folders');
       box.innerHTML = '';
-      if (!cfg.content_dirs.length) { box.innerHTML = '<div class="empty">No folders yet. Add one to search the text inside its images and PDFs.</div>'; return; }
+      if (!cfg.content_dirs.length) { box.innerHTML = `<div class="empty">${tr('No folders yet. Add one to search the text inside its images and PDFs.')}</div>`; return; }
       cfg.content_dirs.forEach((d, i) => {
         const row = document.createElement('div');
         row.className = 'folder'; row.style.animationDelay = `${i * 25}ms`;
-        row.innerHTML = folderIcon + '<span class="path"></span><button aria-label="Remove folder">Remove</button>';
+        row.innerHTML = folderIcon + `<span class="path"></span><button aria-label="${tr('Remove folder')}">${tr('Remove')}</button>`;
         const p = row.querySelector('.path'); p.textContent = d; p.title = d;
         row.querySelector('button').onclick = async () => {
           if (await save({ content_dirs: cfg.content_dirs.filter((x) => x !== d) }, 'Folder removed; its text leaves the index')) renderFolders();
@@ -686,9 +696,9 @@
     $('gh').onclick = () => invoke('maintenance', { what: 'github' });
     $('forget').onclick = async () => {
       const b = $('forget');
-      if (b.dataset.armed) { await invoke('maintenance', { what: 'forget' }); delete b.dataset.armed; b.textContent = 'Forget'; toast('Learned results and suggestions cleared'); return; }
-      b.dataset.armed = 1; b.textContent = 'Click again to confirm';
-      setTimeout(() => { delete b.dataset.armed; b.textContent = 'Forget'; }, 3000);
+      if (b.dataset.armed) { await invoke('maintenance', { what: 'forget' }); delete b.dataset.armed; b.textContent = tr('Forget'); toast('Learned results and suggestions cleared'); return; }
+      b.dataset.armed = 1; b.textContent = tr('Click again to confirm');
+      setTimeout(() => { delete b.dataset.armed; b.textContent = tr('Forget'); }, 3000);
     };
 
     // ---------- about / updates ----------
@@ -696,10 +706,10 @@
     function showUpdate(r) {
       update = r.available || null;
       $('updDot').hidden = !update;
-      $('updTitle').textContent = update ? `Seek ${update.version} is available` : `Seek ${r.current}`;
-      $('updSub').textContent = r.error ? r.error : update ? `You have ${r.current}. Installing takes a few seconds; Seek restarts by itself.` : 'You have the latest version.';
+      $('updTitle').textContent = update ? tr('Seek {0} is available', update.version) : `Seek ${r.current}`;
+      $('updSub').textContent = r.error ? tr(r.error) : update ? tr('You have {0}. Installing takes a few seconds; Seek restarts by itself.', r.current) : tr('You have the latest version.');
       $('updSub').className = r.error ? 'sub err' : 'sub';
-      $('updBtn').textContent = update ? 'Install now' : 'Check now';
+      $('updBtn').textContent = tr(update ? 'Install now' : 'Check now');
       $('updBtn').className = update ? 'primary' : '';
       $('notes').hidden = !(update && update.notes);
       if (update) $('notes').textContent = update.notes;
@@ -708,11 +718,11 @@
       const b = $('updBtn');
       b.disabled = true;
       if (update) {
-        b.textContent = 'Downloading…';
-        try { await invoke('update_install'); } catch (e) { toast(String(e), true); b.disabled = false; b.textContent = 'Install now'; }
+        b.textContent = tr('Downloading…');
+        try { await invoke('update_install'); } catch (e) { toast(String(e), true); b.disabled = false; b.textContent = tr('Install now'); }
         return;
       }
-      b.textContent = 'Checking…';
+      b.textContent = tr('Checking…');
       showUpdate(await invoke('update_check'));
       b.disabled = false;
     };
@@ -721,28 +731,32 @@
 
     // ---------- load ----------
     function renderStatus(s) {
-      $('contentStatus').textContent = (cfg.ocr_images || cfg.index_pdfs) ? s.content : 'Off';
-      $('pulse').className = /Reading|indexing/i.test(s.content) ? 'pulse busy' : 'pulse';
-      $('filesSub').textContent = !cfg.files ? 'Off (Performance)' : s.indexingFiles ? `Scanning your drives… ${s.files.toLocaleString()} so far` : `${s.files.toLocaleString()} files and folders indexed on every drive`;
-      $('learnSub').textContent = s.learned || s.suggested ? `What you picked for ${s.learned} searches, ranked first next time, and ${s.suggested} things you opened, for suggestions` : 'Nothing learned yet: pick results and Seek ranks them first next time';
+      $('contentStatus').textContent = (cfg.ocr_images || cfg.index_pdfs) ? s.content : tr('Off');
+      $('pulse').className = s.contentBusy ? 'pulse busy' : 'pulse';
+      $('filesSub').textContent = !cfg.files ? tr('Off (Performance)') : tr(s.indexingFiles ? 'Scanning your drives… {0} so far' : '{0} files and folders indexed on every drive', s.files.toLocaleString());
+      $('learnSub').textContent = s.learned || s.suggested ? tr('What you picked for {0} searches, ranked first next time, and {1} things you opened, for suggestions', s.learned, s.suggested) : tr('Nothing learned yet: pick results and Seek ranks them first next time');
     }
     async function load() {
+      const l = await invoke('lang_get');
+      SeekLang.set(l);
+      l.langs.forEach(([code, name]) => $('lang').add(new Option(name, code)));
       const s = await invoke('settings_get');
       cfg = s.cfg;
       SeekThemes.apply(cfg.look, invoke);
-      $('ver').textContent = 'Version ' + s.version;
+      $('ver').textContent = tr('Version {0}', s.version);
       $('updTitle').textContent = 'Seek ' + s.version;
       showKeys(cfg.hotkey);
-      if (s.hotkeyError) { $('hkSub').textContent = s.hotkeyError; $('hkSub').className = 'sub err'; }
+      if (s.hotkeyError) { $('hkSub').textContent = tr(s.hotkeyError); $('hkSub').className = 'sub err'; }
+      buildLook(); paintLook(cfg.look);
+      SeekLang.dom(document.body); // before the user's own texts are on the page
       paintFlags();
       quicks = cfg.quicks.map((k) => ({ ...k })); renderQuicks();
       $('autostart').checked = s.autostart;
       $('autoCheck').checked = cfg.auto_check_updates; $('autoInstall').checked = cfg.auto_install_updates;
-      for (const [id, val] of [['web', cfg.web_search], ['max', String(cfg.max_results)]]) {
+      for (const [id, val] of [['lang', cfg.lang], ['web', cfg.web_search], ['max', String(cfg.max_results)]]) {
         $(id).value = val;
-        if ($(id).value !== val) { $(id).add(new Option(id === 'web' ? 'Custom' : val, val)); $(id).value = val; }
+        if ($(id).value !== val) { $(id).add(new Option(id === 'web' ? tr('Custom') : val, val)); $(id).value = val; }
       }
-      buildLook(); paintLook(cfg.look);
       renderFolders(); renderStatus(s);
       if (s.update) showUpdate({ current: s.version, available: s.update });
       go(location.hash.slice(1));

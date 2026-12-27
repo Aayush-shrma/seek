@@ -245,7 +245,7 @@ pub fn connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
     let known = w.profile_of(ssid);
     if let (Some(p), None) = (&known, password) {
         w.join(p)?;
-        return if w.joined(ssid) { Ok(()) } else { Err(format!("Couldn't connect to {ssid}. Is it in range? If its password changed, forget it and connect again.")) };
+        return if w.joined(ssid) { Ok(()) } else { Err(crate::lang::f("Couldn't connect to {0}. Is it in range? If its password changed, forget it and connect again.", &[ssid])) };
     }
     let net = net.ok_or("That network is out of range")?;
     let xml = new_profile(ssid, &net.dot11Ssid, net.dot11DefaultAuthAlgorithm, net.bSecurityEnabled.as_bool(), password)?;
@@ -261,7 +261,7 @@ pub fn connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
         let _ = forget(ssid);
     }
     r?;
-    Err(if password.is_some() { "Couldn't connect. Check the password and try again.".into() } else { format!("Couldn't connect to {ssid}") })
+    Err(if password.is_some() { "Couldn't connect. Check the password and try again.".into() } else { crate::lang::f("Couldn't connect to {0}", &[ssid]) })
 }
 
 fn new_profile(name: &str, ssid: &DOT11_SSID, auth: DOT11_AUTH_ALGORITHM, secure: bool, password: Option<&str>) -> Result<String, String> {
