@@ -613,7 +613,7 @@ async fn act(app: AppHandle, core: State<'_, Arc<Core>>, item: Item, action: Str
         ("open", "shell") => actions::terminal(&dirs::home_dir().unwrap_or_default(), Some(p)),
         ("open", _) => {
             core.remember(&item, &q);
-            actions::open(p)
+            actions::open(p).map(|_| actions::send_in_chatgpt(p))
         }
         ("admin", _) => {
             core.remember(&item, &q);
