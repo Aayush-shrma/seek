@@ -3,6 +3,10 @@
 One search bar for everything: apps, every file and folder on your drives, the text inside images (OCR) and PDFs, plus math, web search, shell commands and system commands.
 Press **Alt+Space**. Runs on Windows and Linux (Tauri: Rust backend + HTML UI).
 
+<p align="center">
+  <img src="docs/demo.webp" alt="Seek over a colourful wallpaper: typing finds Spotify, Discord and Paint, /img ramen finds photos with that word in them, and /pdf powerhouse finds the page of a PDF that says it" width="800">
+</p>
+
 ## Install (Windows 10/11)
 
 From PowerShell:
@@ -64,6 +68,10 @@ Seek learns from what you pick: if you type `power` and open PowerShell, then `p
 ## Settings
 
 Open Seek from its own search results (type `seek` or `settings`), from the Start Menu, or from the tray icon → *Settings…*. Changes apply right away:
+
+<p align="center">
+  <img src="docs/settings.png" alt="Seek's Settings window: shortcut, language, web search, suggestions and clipboard history" width="600">
+</p>
 
 - **Shortcut:** click the keys and press a new combination. If another app already owns it, Seek says so and keeps the old one.
 - **Language:** English or Español, or whichever Windows uses.
