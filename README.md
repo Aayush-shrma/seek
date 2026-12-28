@@ -4,7 +4,7 @@ One search bar for everything: apps, every file and folder on your drives, the t
 Press **Alt+Space**. Runs on Windows and Linux (Tauri: Rust backend + HTML UI).
 
 <p align="center">
-  <img src="docs/demo.webp" alt="Seek over a colourful wallpaper: typing finds Spotify, Discord and Paint, /img ramen finds photos with that word in them, and /pdf powerhouse finds the page of a PDF that says it" width="800">
+  <img src="docs/demo-1080p.webp" alt="Seek over a colourful wallpaper: typing finds Spotify, Discord and Paint, /img ramen finds photos with that word in them, and /pdf powerhouse finds the page of a PDF that says it" width="100%">
 </p>
 
 ## Install (Windows 10/11)
