@@ -25,6 +25,8 @@ pub struct Content {
     db: PathBuf,
     search_conn: Mutex<Option<Connection>>,
     roots: RwLock<Vec<PathBuf>>,
+    /// Folders that weren't there at the last pass.
+    offline: RwLock<Vec<PathBuf>>,
     /// The English text and what fills its {0}, {1}…: translated when it's shown.
     pub status: Mutex<(&'static str, Vec<String>)>,
     ocr: AtomicBool,
@@ -171,6 +173,23 @@ fn skipped(p: &Path) -> bool {
     p.components().any(|c| SKIP_DIRS.contains(&c.as_os_str().to_string_lossy().to_lowercase().as_str()))
 }
 
+/// Should `p`, which wasn't found, be forgotten? Not if it may come back (an unplugged drive, a network folder, a
+/// folder that couldn't be read just now): reading everything again takes hours.
+fn gone(p: &Path, roots: &[PathBuf], offline: &[PathBuf]) -> bool {
+    let Some(root) = roots.iter().find(|r| p.starts_with(r)) else { return true }; // its folder was removed in Settings
+    if offline.iter().any(|r| p.starts_with(r)) {
+        return false;
+    }
+    match p.try_exists() {
+        Ok(there) => !there || skipped(p) || p.strip_prefix(root).unwrap_or(p).components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')),
+        Err(_) => false,
+    }
+}
+
+fn offline(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots.iter().filter(|r| !r.is_dir()).cloned().collect()
+}
+
 impl Content {
     pub fn new(db: PathBuf, roots: Vec<PathBuf>, ocr: bool, pdf: bool) -> Content {
         // migrates the schema before the indexer thread opens its own connection
@@ -178,6 +197,7 @@ impl Content {
             search_conn: Mutex::new(open_db(&db).ok()),
             db,
             roots: RwLock::new(with_captures(roots)),
+            offline: Default::default(),
             status: Mutex::new(("Reading text in images and PDFs…", vec![])),
             ocr: AtomicBool::new(ocr),
             pdf: AtomicBool::new(pdf),
@@ -221,15 +241,19 @@ impl Content {
         let g = self.search_conn.lock().unwrap();
         let Some(c) = g.as_ref() else { return vec![] };
         let long: Vec<&String> = terms.iter().filter(|t| t.chars().count() >= 3).collect();
-        let base = "SELECT docs.path, docs.body FROM docs JOIN files ON files.path = docs.path WHERE docs.kind = ?1";
+        let mut sql = "SELECT docs.path, docs.body FROM docs JOIN files ON files.path = docs.path WHERE docs.kind = ?1".to_string();
+        let mut args = vec![kind.to_string()];
+        // can't be opened now, and asking a missing network folder about every hit is slow
+        for r in self.offline.read().unwrap().iter() {
+            args.push(format!("{}{}", r.to_string_lossy().trim_end_matches(std::path::MAIN_SEPARATOR), std::path::MAIN_SEPARATOR));
+            sql += &format!(" AND substr(docs.path, 1, length(?{0})) <> ?{0}", args.len());
+        }
         let rows = |sql: &str, args: Vec<String>| -> Vec<(String, String)> {
             let Ok(mut st) = c.prepare(sql) else { return vec![] };
             st.query_map(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?))).map(|r| r.flatten().collect()).unwrap_or_default()
         };
         let found = if long.is_empty() {
             // trigram can't index terms under 3 characters: LIKE, newest first
-            let mut sql = base.to_string();
-            let mut args = vec![kind.to_string()];
             for t in &terms {
                 sql += &format!(" AND docs.body LIKE ?{} ESCAPE '\\'", args.len() + 1);
                 args.push(format!("%{}%", t.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
@@ -238,7 +262,8 @@ impl Content {
         } else {
             // any term may match (OCR misreads words), then rank: whole phrase, most terms, terms close together
             let any = long.iter().map(|t| format!("\"{}\"", t.replace('"', "\"\""))).collect::<Vec<_>>().join(" OR ");
-            let cands = rows(&format!("{base} AND docs MATCH ?2 ORDER BY files.mtime DESC LIMIT 2000"), vec![kind.to_string(), any]);
+            args.push(any);
+            let cands = rows(&format!("{sql} AND docs MATCH ?{} ORDER BY files.mtime DESC LIMIT 2000", args.len()), args);
             let mut ranked: Vec<(i64, usize, (String, String))> = cands.into_iter().enumerate().filter_map(|(i, r)| rank(&r.1, &terms).map(|s| (s, i, r))).collect();
             ranked.sort_by_key(|(s, i, _)| (-s, *i)); // ties: newest first (candidates come newest first)
             ranked.into_iter().take(limit).map(|(_, _, r)| r).collect()
@@ -353,8 +378,11 @@ impl Content {
         let md = match std::fs::metadata(p) {
             Ok(md) if md.is_file() => md,
             _ => {
-                c.execute("DELETE FROM files WHERE path=?1", [&ps])?;
-                c.execute("DELETE FROM docs WHERE path=?1", [&ps])?;
+                let roots = self.roots.read().unwrap().clone();
+                if gone(p, &roots, &offline(&roots)) {
+                    c.execute("DELETE FROM files WHERE path=?1", [&ps])?;
+                    c.execute("DELETE FROM docs WHERE path=?1", [&ps])?;
+                }
                 return Ok(None);
             }
         };
@@ -398,10 +426,14 @@ impl Content {
             }
         }
         let switched_off = |p: &Path| kind_of(p, true, true).is_some() && kind_of(p, ocr, pdf).is_none() && roots.iter().any(|r| p.starts_with(r));
-        for gone in known.keys().filter(|k| !seen.contains(*k) && !switched_off(Path::new(k.as_str()))) {
-            c.execute("DELETE FROM files WHERE path=?1", [gone])?;
-            c.execute("DELETE FROM docs WHERE path=?1", [gone])?;
+        let offline = offline(&roots); // after the walk, so a drive pulled out during it counts too
+        *self.offline.write().unwrap() = offline.clone();
+        let t = c.unchecked_transaction()?;
+        for k in known.keys().filter(|k| !seen.contains(*k) && !switched_off(Path::new(k.as_str())) && gone(Path::new(k.as_str()), &roots, &offline)) {
+            t.execute("DELETE FROM files WHERE path=?1", [k])?;
+            t.execute("DELETE FROM docs WHERE path=?1", [k])?;
         }
+        t.commit()?;
         todo.sort_by_key(|(m, _)| -m); // recent screenshots are the ones people search for
         let total = todo.len();
         let mut todo = todo.into_iter().map(|t| t.1);
@@ -446,6 +478,9 @@ fn read_text(p: &Path, kind: &str) -> String {
 }
 
 fn store(c: &Connection, p: &Path, kind: &str, mtime: i64, text: &str) -> rusqlite::Result<()> {
+    if text.is_empty() && !p.exists() {
+        return Ok(()); // its drive went away while it was being read: that's not a file without text
+    }
     let ps = p.to_string_lossy();
     // all or nothing: a quit in between must not mark a file as read without its text
     let t = c.unchecked_transaction()?;
@@ -706,6 +741,44 @@ mod tests {
         ct.pdf.store(true, Relaxed);
         ct.pass(&c, &rx).unwrap();
         assert_eq!(left(), None, "on again: a file that's gone drops out");
+        drop((c, ct));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unplugged_folder_keeps_its_text() {
+        let dir = std::env::temp_dir().join(format!("seek-unplug-{}", std::process::id()));
+        let (usb, away) = (dir.join("usb"), dir.join("away"));
+        std::fs::create_dir_all(&usb).unwrap();
+        std::fs::create_dir_all(dir.join("home")).unwrap();
+        let ct = Content::new(dir.join("t.db"), vec![usb.clone(), dir.join("home")], true, true);
+        let c = open_db(&ct.db).unwrap();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let add = |p: PathBuf| {
+            std::fs::write(&p, "x").unwrap();
+            store(&c, &p, "pdf", mtime_of(&std::fs::metadata(&p).unwrap()), "invoice").unwrap();
+        };
+        (0..3).for_each(|i| add(usb.join(format!("{i}.pdf"))));
+        add(dir.join("home").join("here.pdf"));
+        add(dir.join("home").join("deleted.pdf"));
+        let found = |q: &str, max| ct.search(q, "pdf", max).len();
+        assert_eq!((found("invoice", 9), found("in", 9)), (5, 5));
+
+        std::fs::rename(&usb, &away).unwrap();
+        std::fs::remove_file(dir.join("home").join("deleted.pdf")).unwrap();
+        ct.index_one(&c, &usb.join("0.pdf"), None).unwrap(); // what the watcher does
+        store(&c, &usb.join("1.pdf"), "pdf", 1, "").unwrap(); // pulled out while it was being read
+        ct.pass(&c, &rx).unwrap();
+        assert_eq!((found("invoice", 1), found("in", 1), found("", 9)), (1, 1, 1), "what can't be opened takes no one's place");
+        let kept = || c.query_row("SELECT count(*) FROM docs", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(kept(), 4, "only the deleted file is forgotten");
+
+        std::fs::rename(&away, &usb).unwrap();
+        ct.pass(&c, &rx).unwrap();
+        assert_eq!(found("invoice", 9), 4, "back without reading anything again");
+        ct.roots.write().unwrap().retain(|r| *r != usb);
+        ct.pass(&c, &rx).unwrap();
+        assert_eq!(kept(), 1, "a folder removed in Settings is still forgotten");
         drop((c, ct));
         let _ = std::fs::remove_dir_all(dir);
     }
