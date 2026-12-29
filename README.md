@@ -29,7 +29,9 @@ It installs the packages Seek needs (asks for sudo), and Rust if you don't have 
 
 On Wayland, and on desktops that already use Alt+Space, make a shortcut for `~/.local/bin/seek --toggle` in the desktop's keyboard settings. Without `tesseract`, everything but `/img` works. Local disks are scanned; network shares, and Windows drives in WSL, are not. Changes in your home folder show up live, the rest at the next start or *Rebuild file index*.
 
-## Uninstall
+## Uninstall (Windows 10/11)
+
+From PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/Aayush-shrma/seek/main/uninstall.ps1 | iex
@@ -37,7 +39,17 @@ irm https://raw.githubusercontent.com/Aayush-shrma/seek/main/uninstall.ps1 | iex
 
 It removes Seek, then asks whether to delete your data too (search index, learned results, settings). You can also use the tray icon → *Uninstall Seek…*, or Settings → Apps.
 
-On Linux: `curl -fsSL https://raw.githubusercontent.com/Aayush-shrma/seek/main/install.sh | bash -s -- --uninstall`
+## Uninstall (Linux)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Aayush-shrma/seek/main/install.sh | bash -s -- --uninstall
+```
+
+It removes Seek and keeps your data. To delete that too, and the source it was built from:
+
+```sh
+rm -rf ~/.config/dev.seek.launcher ~/.local/share/dev.seek.launcher ~/.cache/seek-build
+```
 
 ## What you can type
 
