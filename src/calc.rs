@@ -2,11 +2,15 @@
 //! "20% of 50", "20% off 50" and unit conversion ("10 km in miles").
 
 pub fn eval(s: &str) -> Option<f64> {
+    // every open bracket is a call deeper: a long pasted run of them would overflow the stack and end Seek
+    if s.len() > 1000 || dashed(s.trim()) {
+        return None;
+    }
     let s = s.to_lowercase();
     let s = s.trim().trim_end_matches('=').trim();
     if let Some((p, of)) = s.split_once("% of ").or_else(|| s.split_once("% off ")) {
         let (p, of) = (number(p)?, number(of)?);
-        return Some(if s.contains("% off ") { of - of * p / 100.0 } else { of * p / 100.0 });
+        return Some(if s.contains("% off ") { of - of * p / 100.0 } else { of * p / 100.0 }).filter(|v| v.is_finite());
     }
     // only fire for things that look like math, not plain numbers or words
     let mathy = s.chars().any(|c| "+-*/^%(".contains(c)) || s.contains("pi");
@@ -19,12 +23,23 @@ pub fn eval(s: &str) -> Option<f64> {
     (p.i == p.s.len() && v.is_finite()).then_some(v)
 }
 
+/// A date or phone number (2024-01-15, 555-123-4567), not a sum. With spaces or `=` it's a sum again.
+fn dashed(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.len() < 2 || !parts.iter().all(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit())) {
+        return false;
+    }
+    let len: Vec<usize> = parts.iter().map(|p| p.len()).collect();
+    parts.iter().any(|p| p.len() > 1 && p.starts_with('0')) || matches!(len[..], [4, 1..=2, 1..=2] | [1..=2, 1..=2, 4] | [3, 3, 4] | [_, 3, 3, 4])
+}
+
 pub fn fmt(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e15 {
         format!("{}", v as i64)
     } else {
         let s = format!("{:.10}", v);
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        if s == "-0" { "0".into() } else { s.into() }
     }
 }
 
@@ -225,6 +240,14 @@ mod tests {
         assert_eq!(eval("20% of 50"), Some(10.0));
         assert_eq!(eval("25% off 1,200"), Some(900.0));
         assert_eq!(eval("best% of us"), None);
+        assert_eq!(eval("1e308% of 1e308"), None);
+        for s in ["2024-01-15", "15-1-2024", "10-05", "555-123-4567", "1-800-555-1234"] {
+            assert_eq!(eval(s), None, "{s} is a date or a phone number");
+        }
+        assert_eq!((eval("100-20"), eval("10-2-3"), eval("2024-1-15="), eval("2024 - 1 - 15")), (Some(80.0), Some(5.0), Some(2008.0), Some(2008.0)));
+        assert_eq!(eval(&format!("{}1{}", "(".repeat(499), ")".repeat(499))), Some(1.0));
+        assert_eq!((eval(&"(".repeat(100_000)), eval(&"-".repeat(100_000)), convert(&format!("{}1 km in m", "(".repeat(100_000)))), (None, None, None));
+        assert_eq!(fmt(-1e-16), "0");
         assert_eq!(fmt(7.0 / 2.0), "3.5");
         assert_eq!(fmt(1.0 / 3.0), "0.3333333333");
     }
