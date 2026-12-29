@@ -180,8 +180,9 @@ fn gone(p: &Path, roots: &[PathBuf], offline: &[PathBuf]) -> bool {
     if offline.iter().any(|r| p.starts_with(r)) {
         return false;
     }
+    let inside = p.strip_prefix(root).unwrap_or(p);
     match p.try_exists() {
-        Ok(there) => !there || skipped(p) || p.strip_prefix(root).unwrap_or(p).components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')),
+        Ok(there) => !there || skipped(inside) || inside.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')),
         Err(_) => false,
     }
 }
@@ -335,7 +336,7 @@ impl Content {
             }
             let deadline = Instant::now() + RESCAN_EVERY;
             loop {
-                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(60))) {
                     Ok(p) if p.as_os_str().is_empty() => break,
                     Ok(p) => {
                         self.index_new(&c, &rx, p);
@@ -343,11 +344,21 @@ impl Content {
                             break; // it may have swallowed the wake-up for new settings
                         }
                     }
-                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline || self.drives_changed() => break,
+                    Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
         }
+    }
+
+    /// Did a folder go away or come back since the last pass? One that's back has to be watched again.
+    fn drives_changed(&self) -> bool {
+        let changed = offline(&self.roots.read().unwrap()) != *self.offline.read().unwrap();
+        if changed {
+            self.watch();
+        }
+        changed
     }
 
     /// A file appeared or changed: wait until it's done being written, then read it (plus any others that arrived).
@@ -428,8 +439,9 @@ impl Content {
         let switched_off = |p: &Path| kind_of(p, true, true).is_some() && kind_of(p, ocr, pdf).is_none() && roots.iter().any(|r| p.starts_with(r));
         let offline = offline(&roots); // after the walk, so a drive pulled out during it counts too
         *self.offline.write().unwrap() = offline.clone();
+        let forget: Vec<&String> = known.keys().filter(|k| !seen.contains(*k) && !switched_off(Path::new(k.as_str())) && gone(Path::new(k.as_str()), &roots, &offline)).collect();
         let t = c.unchecked_transaction()?;
-        for k in known.keys().filter(|k| !seen.contains(*k) && !switched_off(Path::new(k.as_str())) && gone(Path::new(k.as_str()), &roots, &offline)) {
+        for k in forget {
             t.execute("DELETE FROM files WHERE path=?1", [k])?;
             t.execute("DELETE FROM docs WHERE path=?1", [k])?;
         }
@@ -762,18 +774,26 @@ mod tests {
         add(dir.join("home").join("here.pdf"));
         add(dir.join("home").join("deleted.pdf"));
         let found = |q: &str, max| ct.search(q, "pdf", max).len();
+        // the oldest, so files that can't be opened would come before it
+        let (here, old) = (dir.join("home").join("here.pdf"), std::time::UNIX_EPOCH + Duration::from_secs(1_000_000));
+        std::fs::File::options().write(true).open(&here).unwrap().set_modified(old).unwrap();
+        store(&c, &here, "pdf", 1_000_000, "invoice").unwrap();
         assert_eq!((found("invoice", 9), found("in", 9)), (5, 5));
+        assert!(!ct.drives_changed());
 
         std::fs::rename(&usb, &away).unwrap();
         std::fs::remove_file(dir.join("home").join("deleted.pdf")).unwrap();
         ct.index_one(&c, &usb.join("0.pdf"), None).unwrap(); // what the watcher does
         store(&c, &usb.join("1.pdf"), "pdf", 1, "").unwrap(); // pulled out while it was being read
+        assert!(ct.drives_changed());
         ct.pass(&c, &rx).unwrap();
+        assert!(!ct.drives_changed());
         assert_eq!((found("invoice", 1), found("in", 1), found("", 9)), (1, 1, 1), "what can't be opened takes no one's place");
         let kept = || c.query_row("SELECT count(*) FROM docs", [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(kept(), 4, "only the deleted file is forgotten");
 
         std::fs::rename(&away, &usb).unwrap();
+        assert!(ct.drives_changed());
         ct.pass(&c, &rx).unwrap();
         assert_eq!(found("invoice", 9), 4, "back without reading anything again");
         ct.roots.write().unwrap().retain(|r| *r != usb);
