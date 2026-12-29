@@ -356,6 +356,7 @@
   "GitHub is busy right now; try again later": "GitHub está ocupado ahora mismo; inténtalo más tarde",
   "Couldn't reach GitHub: {0}": "No se pudo conectar con GitHub: {0}",
   "No release found on GitHub": "No se encontró ninguna versión en GitHub",
+  "The update is already being downloaded": "La actualización ya se está descargando",
   "Download failed: {0}": "Error en la descarga: {0}",
   "No update to install; check first": "No hay ninguna actualización que instalar; búscala primero",
   "Help": "Ayuda",

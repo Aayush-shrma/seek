@@ -52,6 +52,9 @@ pub fn notes(version: &str) -> String {
 /// could be killed along with Seek, leaving no Seek at all).
 #[cfg(windows)]
 pub fn install(r: &Release) -> Result<(), String> {
+    // the tray, Settings and the hourly check can all ask for it, and they'd write the same file
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_one) = ONE.try_lock() else { return Err(crate::lang::t("The update is already being downloaded").into()) };
     use std::os::windows::process::CommandExt;
     let url = format!("{RELEASES}/download/v{}/Seek-setup.exe", r.version);
     let setup = std::env::temp_dir().join(format!("Seek-setup-{}.exe", r.version));

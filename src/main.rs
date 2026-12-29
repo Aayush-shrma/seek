@@ -1308,10 +1308,20 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             "quit" => app.exit(0),
             "update" => {
                 let pending = app.state::<Arc<Core>>().update.lock().unwrap().clone();
-                match pending {
-                    Some(r) if update::install(&r).is_ok() => {}
-                    _ => open_settings_at(app, "about"),
-                }
+                let Some(r) = pending else { return open_settings_at(app, "about") };
+                // on its own thread: this one draws every window
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let entry = app.state::<Tray>().update.clone();
+                    let _ = entry.set_text(t("Downloading…"));
+                    let _ = entry.set_enabled(false);
+                    let done = update::install(&r);
+                    let _ = entry.set_enabled(true);
+                    tray_texts(&app);
+                    if done.is_err() {
+                        open_settings_at(&app, "about");
+                    }
+                });
             }
             // its window asks whether to delete app data too; Seek quits so its files can be removed
             "uninstall" => {
