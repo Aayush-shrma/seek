@@ -21,7 +21,7 @@ mod wifi;
 use serde::{Deserialize, Serialize};
 use lang::{f, t};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, RwLock};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -261,6 +261,39 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// The user's data in `path`. If it's there but unreadable it is moved aside, never over an older one, because the
+/// defaults are about to be saved in its place; the second value is where it went.
+fn load_or_default<T: Default>(path: &Path, parse: impl Fn(&str) -> Option<T>) -> (T, Option<PathBuf>) {
+    use std::io::ErrorKind::{InvalidData, NotFound};
+    let mut read = std::fs::read_to_string(path);
+    for _ in 0..5 {
+        match &read {
+            Err(e) if e.kind() == NotFound => return (T::default(), None),
+            // a backup or antivirus has it open: that passes, and doesn't make it broken
+            Err(e) if e.kind() != InvalidData => std::thread::sleep(std::time::Duration::from_millis(200)),
+            _ => break,
+        }
+        read = std::fs::read_to_string(path);
+    }
+    // some editors start the file with a BOM, which isn't JSON
+    if let Some(v) = read.ok().and_then(|s| parse(s.trim_start_matches('\u{feff}'))) {
+        return (v, None);
+    }
+    let bad = (1..).map(|n| path.with_extension(if n == 1 { "json.bad".into() } else { format!("json.bad{n}") })).find(|p| !p.exists());
+    (T::default(), bad.filter(|b| std::fs::rename(path, b).is_ok()))
+}
+
+/// Replace a file in one step, so a crash or power cut leaves the old or the new one, never half of it.
+fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("json.tmp");
+    let mut w = std::fs::File::create(&tmp)?;
+    w.write_all(text.as_bytes())?;
+    w.sync_all()?;
+    drop(w);
+    std::fs::rename(&tmp, path)
+}
+
 /// What the user opens: overall, and per typed query, so "power" learns to mean PowerShell.
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)] // so a v1 file (a bare map) falls through to the old format
@@ -273,9 +306,9 @@ struct History {
 }
 
 impl History {
-    fn load(s: &str) -> Self {
+    fn load(s: &str) -> Option<Self> {
         // v1 files were just the `opens` map
-        serde_json::from_str(s).ok().or_else(|| serde_json::from_str(s).ok().map(|opens| History { opens, ..Default::default() })).unwrap_or_default()
+        serde_json::from_str(s).ok().or_else(|| serde_json::from_str(s).ok().map(|opens| History { opens, ..Default::default() }))
     }
 
     /// Ranking boost for `key` while `lq` is typed: picks made with a related query (one a prefix of the other) count most.
@@ -479,7 +512,7 @@ impl Core {
 
     fn save_home(&self, h: &Home) {
         if let Ok(s) = serde_json::to_string(h) {
-            let _ = std::fs::write(&self.home_path, s);
+            let _ = write_whole(&self.home_path, &s);
         }
     }
 
@@ -513,7 +546,7 @@ impl Core {
             *h.picks.entry(q).or_default().entry(key.to_string()).or_default() += 1;
         }
         if let Ok(s) = serde_json::to_string(&*h) {
-            let _ = std::fs::write(&self.history_path, s);
+            let _ = write_whole(&self.history_path, &s);
         }
     }
 }
@@ -950,7 +983,7 @@ fn settings_save(app: AppHandle, core: State<'_, Arc<Core>>, cfg: Config) -> Res
         *core.hotkey_error.lock().unwrap() = None;
     }
     // saved first: if that fails, nothing has changed yet
-    let saved = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string()).and_then(|j| std::fs::write(&core.cfg_path, j).map_err(|e| e.to_string()));
+    let saved = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string()).and_then(|j| write_whole(&core.cfg_path, &j).map_err(|e| e.to_string()));
     if let Err(e) = saved {
         if cfg.hotkey != old.hotkey {
             let _ = set_hotkey(&app, &old.hotkey);
@@ -1009,7 +1042,7 @@ fn maintenance(core: State<'_, Arc<Core>>, what: String) -> Result<(), String> {
         "forget" => {
             let mut h = core.history.lock().unwrap();
             *h = History::default();
-            std::fs::write(&core.history_path, "{}").map_err(|e| e.to_string())?;
+            write_whole(&core.history_path, "{}").map_err(|e| e.to_string())?;
             let mut home = core.home.lock().unwrap();
             home.used.clear(); // pins were a choice, they stay
             core.save_home(&home);
@@ -1176,16 +1209,20 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     if !cfg_path.exists() && !cfg!(debug_assertions) {
         let _ = app.autolaunch().enable();
     }
-    let cfg: Config = std::fs::read_to_string(&cfg_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let (cfg, broken) = load_or_default::<Config>(&cfg_path, |s| serde_json::from_str(s).ok());
     lang::set(&cfg.lang);
-    let _ = std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg)?); // writes defaults / fills new keys
+    if let Some(old) = broken {
+        use tauri_plugin_dialog::DialogExt;
+        app.dialog().message(f("Seek couldn't read your settings file, so it started with the default settings. Your old file is kept here: {0}", &[&old.to_string_lossy()])).title("Seek").show(|_| {});
+    }
+    let _ = write_whole(&cfg_path, &serde_json::to_string_pretty(&cfg)?); // writes defaults / fills new keys
     let history_path = data_dir.join("history.json");
     let home_path = data_dir.join("home.json");
-    let home = std::fs::read_to_string(&home_path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    let (home, _) = load_or_default(&home_path, |s| serde_json::from_str(s).ok());
     let clips = Arc::new(clip::Clips::default());
     clips.set_on(cfg.clipboard);
     clips.watch();
-    let history = History::load(&std::fs::read_to_string(&history_path).unwrap_or_default());
+    let (history, _) = load_or_default(&history_path, History::load);
 
     let icons_path = data_dir.join("icons.bin");
     icon::load_saved(&icons_path);
@@ -1413,6 +1450,35 @@ mod tests {
     }
 
     #[test]
+    fn broken_settings_are_kept() {
+        let dir = std::env::temp_dir().join("seek-broken-settings");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, bad) = (dir.join("config.json"), dir.join("config.json.bad"));
+        let load = || load_or_default::<Config>(&file, |s| serde_json::from_str(s).ok());
+        assert!(load().1.is_none() && !bad.exists(), "a first start is not an error");
+        write_whole(&file, "\u{feff}{\"hotkey\":\"Alt+Q\"}").unwrap();
+        assert!(matches!(load(), (c, None) if c.hotkey == "Alt+Q"), "a BOM is fine");
+        let typo = r#"{"hotkey":"Alt+Q",}"#;
+        write_whole(&file, typo).unwrap();
+        assert!(matches!(load(), (c, Some(b)) if c.hotkey == "Alt+Space" && b == bad));
+        write_whole(&file, "again").unwrap();
+        assert!(load().1.is_some_and(|b| b != bad), "never over the first one");
+        assert_eq!(std::fs::read_to_string(&bad).unwrap(), typo);
+        write_whole(&file, "{}").unwrap();
+        assert!(load().1.is_none() && !dir.join("config.json.tmp").exists());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            write_whole(&file, r#"{"hotkey":"Alt+Q"}"#).unwrap();
+            let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+            std::thread::spawn(move || (std::thread::sleep(std::time::Duration::from_millis(300)), drop(lock)));
+            assert!(matches!(load(), (c, None) if c.hotkey == "Alt+Q"), "locked for a moment is not broken");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn capitals_dont_matter() {
         assert_eq!(strip("/WIFI home", "/wifi"), Some(" home"));
         assert_eq!(strip("/Wi", "/wifi"), None);
@@ -1440,7 +1506,7 @@ mod tests {
 
     #[test]
     fn learns_per_query() {
-        let mut h = History::load(r#"{"C:\\x.exe": 3}"#);
+        let mut h = History::load(r#"{"C:\\x.exe": 3}"#).unwrap();
         assert_eq!(h.opens["C:\\x.exe"], 3, "v1 history still loads");
         h.picks.entry("power".into()).or_default().insert("pwsh".into(), 2);
         assert!(h.boost("pow", "pwsh") > h.boost("pow", "pptx"), "a prefix of the picked query");

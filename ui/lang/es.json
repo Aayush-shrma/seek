@@ -170,6 +170,7 @@
   "Couldn't start the uninstaller of {0}": "No se pudo iniciar el desinstalador de {0}",
   "\"{0}\" isn't a valid shortcut: {1}": "\"{0}\" no es un atajo válido: {1}",
   "{0} is taken by another app (Flow Launcher, PowerToys…?): {1}": "Otra app ya usa {0} (¿Flow Launcher, PowerToys…?): {1}",
+  "Seek couldn't read your settings file, so it started with the default settings. Your old file is kept here: {0}": "Seek no pudo leer tu archivo de ajustes, así que empezó con los ajustes predeterminados. Tu archivo anterior se guardó aquí: {0}",
   "Couldn't save the settings: {0}": "No se pudieron guardar los ajustes: {0}",
 
   "Show Seek": "Mostrar Seek",
