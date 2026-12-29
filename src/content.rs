@@ -303,11 +303,11 @@ impl Content {
         let mut ws = self.watchers.lock().unwrap();
         ws.clear();
         for root in self.roots.read().unwrap().iter() {
-            let tx = tx.clone();
+            let (tx, base) = (tx.clone(), root.clone());
             let w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
                 let Ok(ev) = res else { return };
                 if matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)) {
-                    for p in ev.paths.into_iter().filter(|p| kind_of(p, true, true).is_some() && !skipped(p)) {
+                    for p in ev.paths.into_iter().filter(|p| kind_of(p, true, true).is_some() && !skipped(p.strip_prefix(&base).unwrap_or(p))) {
                         let _ = tx.send(p);
                     }
                 }
@@ -344,7 +344,7 @@ impl Content {
                             break; // it may have swallowed the wake-up for new settings
                         }
                     }
-                    Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline || self.drives_changed() => break,
+                    Err(RecvTimeoutError::Timeout) if Instant::now() >= deadline || self.drive_is_back() => break,
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
@@ -352,13 +352,16 @@ impl Content {
         }
     }
 
-    /// Did a folder go away or come back since the last pass? One that's back has to be watched again.
-    fn drives_changed(&self) -> bool {
-        let changed = offline(&self.roots.read().unwrap()) != *self.offline.read().unwrap();
-        if changed {
+    /// Notes which folders are offline now. Did one come back? Then it's watched again, and needs a pass.
+    fn drive_is_back(&self) -> bool {
+        let roots = self.roots.read().unwrap().clone(); // not locked while a missing network folder takes its time
+        let now = offline(&roots);
+        let back = self.offline.read().unwrap().iter().any(|r| !now.contains(r));
+        *self.offline.write().unwrap() = now;
+        if back {
             self.watch();
         }
-        changed
+        back
     }
 
     /// A file appeared or changed: wait until it's done being written, then read it (plus any others that arrived).
@@ -779,21 +782,22 @@ mod tests {
         std::fs::File::options().write(true).open(&here).unwrap().set_modified(old).unwrap();
         store(&c, &here, "pdf", 1_000_000, "invoice").unwrap();
         assert_eq!((found("invoice", 9), found("in", 9)), (5, 5));
-        assert!(!ct.drives_changed());
+        assert!(!ct.drive_is_back());
 
         std::fs::rename(&usb, &away).unwrap();
         std::fs::remove_file(dir.join("home").join("deleted.pdf")).unwrap();
         ct.index_one(&c, &usb.join("0.pdf"), None).unwrap(); // what the watcher does
         store(&c, &usb.join("1.pdf"), "pdf", 1, "").unwrap(); // pulled out while it was being read
-        assert!(ct.drives_changed());
+        assert!(!ct.drive_is_back());
+        assert_eq!(found("invoice", 2), 1, "hidden before the next pass; the deleted file still takes a place until then");
         ct.pass(&c, &rx).unwrap();
-        assert!(!ct.drives_changed());
+        assert!(!ct.drive_is_back());
         assert_eq!((found("invoice", 1), found("in", 1), found("", 9)), (1, 1, 1), "what can't be opened takes no one's place");
         let kept = || c.query_row("SELECT count(*) FROM docs", [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(kept(), 4, "only the deleted file is forgotten");
 
         std::fs::rename(&away, &usb).unwrap();
-        assert!(ct.drives_changed());
+        assert!(ct.drive_is_back());
         ct.pass(&c, &rx).unwrap();
         assert_eq!(found("invoice", 9), 4, "back without reading anything again");
         ct.roots.write().unwrap().retain(|r| *r != usb);

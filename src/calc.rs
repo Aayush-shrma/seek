@@ -30,7 +30,14 @@ fn dashed(s: &str) -> bool {
         return false;
     }
     let len: Vec<usize> = parts.iter().map(|p| p.len()).collect();
-    parts.iter().any(|p| p.len() > 1 && p.starts_with('0')) || matches!(len[..], [4, 1..=2, 1..=2] | [1..=2, 1..=2, 4] | [3, 3, 4] | [_, 3, 3, 4])
+    let upto = |i: usize, max: u32| parts[i].parse().is_ok_and(|n: u32| (1..=max).contains(&n));
+    parts.iter().any(|p| p.len() > 1 && p.starts_with('0'))
+        || match len[..] {
+            [4, _, _] => upto(1, 12) && upto(2, 31),
+            [_, _, 4] if len[0] < 3 => upto(0, 31) && upto(1, 31),
+            [3, 3, 4] | [_, 3, 3, 4] => true,
+            _ => false,
+        }
 }
 
 pub fn fmt(v: f64) -> String {
@@ -113,6 +120,9 @@ pub fn convert(s: &str) -> Option<(f64, &'static str)> {
     } else {
         n * from.1 / to.1
     };
+    if !v.is_finite() {
+        return None;
+    }
     // 6 significant digits, at least 2 decimals
     let digits = if v == 0.0 { 2 } else { (5 - v.abs().log10().floor() as i32).clamp(2, 10) };
     Some((format!("{v:.*}", digits as usize).parse().ok()?, sym(to.2)))
@@ -247,6 +257,7 @@ mod tests {
         assert_eq!((eval("100-20"), eval("10-2-3"), eval("2024-1-15="), eval("2024 - 1 - 15")), (Some(80.0), Some(5.0), Some(2008.0), Some(2008.0)));
         assert_eq!(eval(&format!("{}1{}", "(".repeat(499), ")".repeat(499))), Some(1.0));
         assert_eq!((eval(&"(".repeat(100_000)), eval(&"-".repeat(100_000)), convert(&format!("{}1 km in m", "(".repeat(100_000)))), (None, None, None));
+        assert_eq!((eval("1000-20-30"), eval("5000-200-300")), (Some(950.0), Some(4500.0)), "no such date");
         assert_eq!(fmt(-1e-16), "0");
         assert_eq!(fmt(7.0 / 2.0), "3.5");
         assert_eq!(fmt(1.0 / 3.0), "0.3333333333");
@@ -263,6 +274,7 @@ mod tests {
         assert_eq!(convert("1,000 g to kg"), Some((1.0, "kg")));
         assert_eq!(convert("10 km in kg"), None, "different kinds");
         assert_eq!(convert("made in m"), None);
+        assert_eq!(convert(&format!("1{} km to mm", "0".repeat(308))), None, "too big");
         assert_eq!(convert("how to c"), None);
     }
 }
