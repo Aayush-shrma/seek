@@ -6,12 +6,13 @@
 use memchr::{memchr, memmem, memrchr};
 use notify::{event::ModifyKind, event::RenameMode, EventKind, RecursiveMode, Watcher};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 const NONE: u32 = u32::MAX;
 /// Of the cache file: this, then three u64 (bytes of names, folders, entries).
@@ -456,6 +457,10 @@ pub fn default_roots() -> Vec<PathBuf> {
 
 const MAX_DELTA: usize = 20_000;
 const DIR_BONUS: i32 = 8;
+/// Changes were missed: how soon after such a rescan the next one may start.
+const RESCAN_GAP: Duration = Duration::from_secs(5 * 60);
+/// A drive that can't be watched is rescanned this often instead.
+const UNWATCHED: Duration = Duration::from_secs(60 * 60);
 
 /// `Index::pen` for a path that isn't in the index yet.
 fn path_pen(p: &Path) -> i32 {
@@ -465,11 +470,30 @@ fn path_pen(p: &Path) -> i32 {
 /// Changes seen by the file watcher since the last full scan.
 #[derive(Default)]
 struct Delta {
-    /// With the path penalty, worked out once here instead of on every keystroke.
-    added: HashMap<PathBuf, (Instant, i32)>,
+    /// With the path penalty, worked out once here instead of on every keystroke. Sorted: a folder's contents follow it.
+    added: BTreeMap<PathBuf, (Instant, i32)>,
+    /// Hides these and everything in them from the index's results, not from `added`: whatever came back is in there.
     removed: HashMap<PathBuf, Instant>,
 }
 
+impl Delta {
+    fn add(&mut self, p: &Path, t: Instant) {
+        self.added.insert(p.to_path_buf(), (t, path_pen(p)));
+    }
+    fn remove(&mut self, p: &Path, t: Instant) {
+        let inside: Vec<PathBuf> = self.added.range(p.to_path_buf()..).map(|(q, _)| q).take_while(|q| q.starts_with(p)).cloned().collect();
+        for q in &inside {
+            self.added.remove(q);
+        }
+        self.removed.insert(p.to_path_buf(), t);
+    }
+    /// Was it, or a folder it's in, removed (at `since` or later)?
+    fn hides(&self, p: &Path, since: Option<Instant>) -> bool {
+        !self.removed.is_empty() && p.ancestors().any(|a| self.removed.get(a).is_some_and(|t| since.is_none_or(|s| *t >= s)))
+    }
+}
+
+#[derive(Default)]
 pub struct Files {
     pub ix: RwLock<Arc<Index>>,
     delta: Mutex<Delta>,
@@ -480,6 +504,12 @@ pub struct Files {
     cache: PathBuf,
     roots: Vec<PathBuf>,
     watchers: Mutex<Vec<notify::RecommendedWatcher>>,
+    /// New paths, for `follow` to look inside; an empty one only wakes it.
+    fresh: Mutex<Option<Sender<PathBuf>>>,
+    /// Changes were missed: the index needs a rescan.
+    stale: AtomicBool,
+    /// Something isn't being watched.
+    unwatched: AtomicBool,
 }
 
 pub struct FileHit {
@@ -493,13 +523,10 @@ impl Files {
         let ix = if on { Index::load(&cache).unwrap_or_default() } else { Index::default() };
         Arc::new(Files {
             ix: RwLock::new(Arc::new(ix)),
-            delta: Default::default(),
-            progress: AtomicUsize::new(0),
-            building: AtomicBool::new(false),
             on: AtomicBool::new(on),
             cache,
             roots: default_roots(),
-            watchers: Default::default(),
+            ..Default::default()
         })
     }
 
@@ -512,6 +539,8 @@ impl Files {
             self.watch();
         } else {
             self.watchers.lock().unwrap().clear();
+            *self.fresh.lock().unwrap() = None; // ends `follow`
+            self.stale.store(false, Relaxed);
             *self.delta.lock().unwrap() = Default::default();
             *self.ix.write().unwrap() = Default::default();
         }
@@ -551,40 +580,113 @@ impl Files {
         }
         // inotify can't watch all of `/` cheaply, so on Linux only home is live; the rest refreshes on rescan.
         let roots = if cfg!(windows) { self.roots.clone() } else { dirs::home_dir().into_iter().collect() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        *self.fresh.lock().unwrap() = Some(tx.clone());
+        self.unwatched.store(false, Relaxed);
         for root in roots {
-            let me = Arc::downgrade(self);
-            let w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-                let (Ok(ev), Some(me)) = (res, me.upgrade()) else { return };
-                let mut d = me.delta.lock().unwrap();
-                let now = Instant::now();
-                let add = |d: &mut Delta, p: &PathBuf| {
-                    d.removed.remove(p);
-                    d.added.insert(p.clone(), (now, path_pen(p)));
-                };
-                let rm = |d: &mut Delta, p: &PathBuf| {
-                    d.added.remove(p);
-                    d.removed.insert(p.clone(), now);
-                };
-                match ev.kind {
-                    EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => ev.paths.iter().for_each(|p| add(&mut d, p)),
-                    EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => ev.paths.iter().for_each(|p| rm(&mut d, p)),
-                    EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if ev.paths.len() == 2 => {
-                        rm(&mut d, &ev.paths[0]);
-                        add(&mut d, &ev.paths[1]);
-                    }
-                    EventKind::Modify(ModifyKind::Name(_)) => ev.paths.iter().for_each(|p| if p.exists() { add(&mut d, p) } else { rm(&mut d, p) }),
-                    _ => {}
-                }
-                // every search scans the changes, so fold them into a fresh index before the list gets long
-                let full = d.added.len() + d.removed.len() > MAX_DELTA;
-                drop(d);
-                if full {
-                    me.rebuild();
+            let (me, tx) = (Arc::downgrade(self), tx.clone());
+            let w = notify::recommended_watcher(move |res| {
+                if let Some(me) = me.upgrade() {
+                    me.changed(res, &tx);
                 }
             });
-            if let Ok(mut w) = w {
-                if w.watch(&root, RecursiveMode::Recursive).is_ok() {
-                    self.watchers.lock().unwrap().push(w);
+            match w.and_then(|mut w| w.watch(&root, RecursiveMode::Recursive).map(|_| w)) {
+                Ok(w) => self.watchers.lock().unwrap().push(w),
+                Err(e) => {
+                    eprintln!("can't watch {}: {e}", root.display());
+                    self.unwatched.store(true, Relaxed);
+                }
+            }
+        }
+        let me = Arc::downgrade(self);
+        std::thread::spawn(move || Files::follow(me, rx));
+    }
+
+    /// What the watcher saw. No disk access here: while this runs, Windows can only remember so many changes.
+    fn changed(self: &Arc<Self>, res: notify::Result<notify::Event>, fresh: &Sender<PathBuf>) {
+        let ev = match res {
+            Ok(ev) if !ev.need_rescan() => ev,
+            lost => {
+                if lost.is_err() {
+                    self.unwatched.store(true, Relaxed); // it may have stopped for good
+                }
+                self.stale.store(true, Relaxed);
+                let _ = fresh.send(PathBuf::new());
+                return;
+            }
+        };
+        let mut d = self.delta.lock().unwrap();
+        let now = Instant::now();
+        let add = |d: &mut Delta, p: &PathBuf| {
+            d.add(p, now);
+            let _ = fresh.send(p.clone());
+        };
+        match ev.kind {
+            EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => ev.paths.iter().for_each(|p| add(&mut d, p)),
+            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => ev.paths.iter().for_each(|p| d.remove(p, now)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if ev.paths.len() == 2 => {
+                d.remove(&ev.paths[0], now);
+                add(&mut d, &ev.paths[1]);
+            }
+            EventKind::Modify(ModifyKind::Name(_)) => ev.paths.iter().for_each(|p| if p.exists() { add(&mut d, p) } else { d.remove(p, now) }),
+            _ => {}
+        }
+        // every search scans the changes, so fold them into a fresh index before the list gets long
+        let full = d.added.len() + d.removed.len() > MAX_DELTA;
+        drop(d);
+        if full {
+            self.rebuild();
+        }
+    }
+
+    /// The slow part of watching: adds what's inside new folders (one that was moved or renamed is reported without its
+    /// contents), and rescans after changes were missed. Ends when the watchers do.
+    fn follow(me: Weak<Files>, rx: Receiver<PathBuf>) {
+        let mut last: Option<Instant> = None;
+        loop {
+            let Some(waiting) = me.upgrade().map(|f| f.stale.load(Relaxed) || f.unwatched.load(Relaxed)) else { return };
+            let first = match rx.recv_timeout(Duration::from_secs(if waiting { 10 } else { 3600 })) {
+                Ok(p) => Some(p),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+            if first.is_some() {
+                std::thread::sleep(Duration::from_millis(500)); // whatever is making them is still busy
+            }
+            let Some(f) = me.upgrade() else { return };
+            let mut new: Vec<PathBuf> = first.into_iter().chain(rx.try_iter()).filter(|p| !p.as_os_str().is_empty()).collect();
+            new.sort_unstable();
+            new.dedup_by(|p, before| p.starts_with(before)); // looked at along with the folder it's in
+            new.iter().for_each(|p| f.look_inside(p));
+
+            let due = |gap| last.is_none_or(|t: Instant| t.elapsed() >= gap);
+            if last.is_none() && !f.stale.load(Relaxed) {
+                last = f.unwatched.load(Relaxed).then(Instant::now); // the scan at startup counts as the first
+            } else if !f.building.load(Relaxed) && ((f.stale.load(Relaxed) && due(RESCAN_GAP)) || (f.unwatched.load(Relaxed) && due(UNWATCHED))) {
+                last = Some(Instant::now());
+                f.stale.store(false, Relaxed); // before it starts: what's missed from now on needs another
+                f.rebuild();
+            }
+        }
+    }
+
+    fn look_inside(self: &Arc<Self>, dir: &Path) {
+        if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+            return;
+        }
+        let t = Instant::now();
+        let walk = jwalk::WalkDir::new(dir).parallelism(jwalk::Parallelism::Serial).skip_hidden(false).follow_links(false);
+        let inside: Vec<PathBuf> = walk.into_iter().flatten().filter(|e| e.depth > 0).map(|e| e.path()).take(MAX_DELTA + 1).collect();
+        if inside.len() > MAX_DELTA {
+            self.stale.store(true, Relaxed); // as much work as a rescan
+            return;
+        }
+        for some in inside.chunks(500) { // searches need the lock too
+            let mut d = self.delta.lock().unwrap();
+            let now = Instant::now(); // not `t`: a rescan that began during the walk would drop them, and may have missed them
+            for p in some {
+                if !d.hides(p, Some(t)) { // not if it was deleted meanwhile
+                    d.add(p, now);
                 }
             }
         }
@@ -598,13 +700,22 @@ impl Files {
         let q = Query::new(&terms);
         let ix = self.ix.read().unwrap().clone();
         // over-fetch so deleted files can be dropped without leaving the list short
-        let extra = self.delta.lock().unwrap().removed.len().min(50);
-        let mut out: Vec<FileHit> = ix.find(&q, limit + extra).into_iter().map(|(at, score)| FileHit { path: ix.path(at), dir: ix.is_dir(at), score }).collect();
+        let mut want = limit + self.delta.lock().unwrap().removed.len().min(50);
+        let mut out: Vec<FileHit> = loop {
+            let mut hits: Vec<FileHit> = ix.find(&q, want).into_iter().map(|(at, score)| FileHit { path: ix.path(at), dir: ix.is_dir(at), score }).collect();
+            let all = hits.len() < want;
+            let d = self.delta.lock().unwrap();
+            hits.retain(|h| !d.hides(&h.path, None));
+            // a removed folder can hold more matches than that; look further, but not forever
+            if all || hits.len() >= limit || want > 5000 {
+                break hits;
+            }
+            want *= 8;
+        };
         let mut added: Vec<(PathBuf, i32)> = vec![];
         {
             // the watcher needs this lock too: no disk access while holding it
             let d = self.delta.lock().unwrap();
-            out.retain(|h| !d.removed.contains_key(&h.path));
             let known: HashSet<&PathBuf> = out.iter().map(|h| &h.path).collect();
             let mut ln = vec![]; // reused: this runs for every change on every keystroke
             let mut found: Vec<(&PathBuf, i32)> = vec![];
@@ -730,7 +841,7 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn many_recent_changes_stay_fast() {
-    let f = Files { ix: Default::default(), delta: Default::default(), progress: AtomicUsize::new(0), building: AtomicBool::new(false), on: AtomicBool::new(true), cache: PathBuf::new(), roots: vec![], watchers: Default::default() };
+    let f = Files { on: AtomicBool::new(true), ..Default::default() };
     let dir = std::env::temp_dir().join("seek-none");
     f.delta.lock().unwrap().added.extend((0..MAX_DELTA).map(|i| (dir.join(format!("test{i}.txt")), (Instant::now(), 3))));
     let t = Instant::now();
@@ -738,6 +849,61 @@ fn many_recent_changes_stay_fast() {
     let took = t.elapsed();
     println!("{MAX_DELTA} changes: {took:?}");
     assert!(took.as_millis() < 500, "took {took:?}");
+}
+
+/// Whole folders, on a real disk with the real watcher: Windows reports only the folder itself.
+#[cfg(all(test, windows))]
+#[test]
+fn folders_come_and_go() {
+    let tmp = std::env::temp_dir().canonicalize().unwrap().join(format!("seek-watch-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp.to_string_lossy().trim_start_matches(r"\\?\"));
+    let (root, out) = (tmp.join("root"), tmp.join("out"));
+    let _ = std::fs::remove_dir_all(&tmp);
+    for d in [root.join("Proj").join("sub"), root.join("keep"), out.clone()] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let write = |p: PathBuf| std::fs::write(p, "x").unwrap();
+    (0..200).for_each(|i| write(root.join("Proj").join("sub").join(format!("note{i}.txt"))));
+    write(root.join("keep").join("a longer name with note.txt"));
+    let f = Arc::new(Files { on: AtomicBool::new(true), cache: tmp.join("t.idx"), roots: vec![root.clone()], ..Default::default() });
+    let wait = |what: &str, ok: &dyn Fn() -> bool| {
+        let t = Instant::now();
+        while !ok() {
+            assert!(t.elapsed().as_secs() < 15, "{what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let n = |q: &str| f.search(q, 1000).len();
+    f.rebuild();
+    wait("first scan", &|| !f.building.load(Relaxed) && n("note") == 201);
+    f.watch();
+
+    std::fs::rename(root.join("Proj"), out.join("Proj")).unwrap();
+    wait("moved away", &|| n("note") == 1);
+    assert_eq!(f.search("note", 5).len(), 1, "200 gone matches don't crowd out the one that's left");
+    std::fs::create_dir(root.join("Proj")).unwrap();
+    wait("new folder", &|| n("proj") == 1);
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(n("note"), 1, "a new folder of the same name doesn't bring the old files back");
+    std::fs::remove_dir(root.join("Proj")).unwrap();
+    std::fs::rename(out.join("Proj"), root.join("Moved")).unwrap();
+    wait("moved in", &|| n("note") == 201);
+    assert!(f.search("note7.txt", 5)[0].path.ends_with(r"Moved\sub\note7.txt"));
+    std::fs::rename(root.join("Moved"), root.join("Proj")).unwrap();
+    wait("renamed", &|| n("note") == 201 && n("moved") == 0 && f.search("note7.txt", 5)[0].path.starts_with(root.join("Proj")));
+    std::fs::remove_dir_all(root.join("Proj")).unwrap();
+    wait("deleted", &|| n("note") == 1);
+
+    // Windows lost some changes: only a rescan can find them
+    f.watchers.lock().unwrap().clear();
+    write(root.join("keep").join("unseen note.txt"));
+    let tx = f.fresh.lock().unwrap().clone().unwrap();
+    f.changed(Ok(notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan)), &tx);
+    wait("rescan", &|| n("note") == 2);
+    f.set_on(false);
+    drop(tx);
+    wait("the thread ends", &|| Arc::weak_count(&f) == 0);
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// cargo test --release bench_rebuild -- --ignored --nocapture
@@ -779,5 +945,19 @@ fn bench_real_index() {
         }).collect();
         took.sort();
         println!("{q:>12}: median {:?}, worst {:?}", took[10], took[20]);
+    }
+    // the worst case: a huge folder that was just deleted hides nearly every match
+    let f = Files { on: AtomicBool::new(true), ix: RwLock::new(Arc::new(ix)), ..Default::default() };
+    for gone in ["", r"C:\Windows"] {
+        f.delta.lock().unwrap().removed.insert(gone.into(), Instant::now());
+        for q in ["dll", "a"] {
+            let mut took: Vec<_> = (0..11).map(|_| {
+                let t = Instant::now();
+                std::hint::black_box(f.search(q, 40));
+                t.elapsed()
+            }).collect();
+            took.sort();
+            println!("{q:>12} without {gone:?}: median {:?}, worst {:?}", took[5], took[10]);
+        }
     }
 }
