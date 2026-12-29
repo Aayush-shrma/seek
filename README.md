@@ -1,7 +1,7 @@
 # Seek
 
 One search bar for everything: apps, every file and folder on your drives, the text inside images (OCR) and PDFs, plus math, web search, shell commands and system commands.
-Press **Alt+Space**. Made for Windows; Linux is experimental and has to be [built from source](#build) (Tauri: Rust backend + HTML UI).
+Press **Alt+Space**. Made for Windows; Linux is experimental and is [built on your PC](#install-linux) (Tauri: Rust backend + HTML UI).
 
 <p align="center">
   <img src="docs/demo-1080p.webp" alt="Seek over a colourful wallpaper: typing finds Spotify, Discord and Paint, /img ramen finds photos with that word in them, and /pdf powerhouse finds the page of a PDF that says it" width="100%">
@@ -17,6 +17,18 @@ irm https://raw.githubusercontent.com/Aayush-shrma/seek/main/install.ps1 | iex
 
 Or download **Seek-setup.exe** from the [latest release](https://github.com/Aayush-shrma/seek/releases/latest) and run it. Either way it installs for your user only (no admin), starts at login, and opens with Alt+Space. Running the command again updates Seek.
 
+## Install (Linux)
+
+Ubuntu or Debian:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Aayush-shrma/seek/main/install.sh | bash
+```
+
+It installs the packages Seek needs (asks for sudo), and Rust if you don't have it, builds Seek and adds it to your app menu. The first build takes a few minutes. Run it again to update. On other distributions, install the packages yourself first; the script says which.
+
+On Wayland, and on desktops that already use Alt+Space, make a shortcut for `~/.local/bin/seek --toggle` in the desktop's keyboard settings. Without `tesseract`, everything but `/img` works. Local disks are scanned; network shares, and Windows drives in WSL, are not. Changes in your home folder show up live, the rest at the next start or *Rebuild file index*.
+
 ## Uninstall
 
 ```powershell
@@ -24,6 +36,8 @@ irm https://raw.githubusercontent.com/Aayush-shrma/seek/main/uninstall.ps1 | iex
 ```
 
 It removes Seek, then asks whether to delete your data too (search index, learned results, settings). You can also use the tray icon → *Uninstall Seek…*, or Settings → Apps.
+
+On Linux: `curl -fsSL https://raw.githubusercontent.com/Aayush-shrma/seek/main/install.sh | bash -s -- --uninstall`
 
 ## What you can type
 
@@ -136,8 +150,6 @@ Linux (Debian/Ubuntu):
 sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev build-essential tesseract-ocr
 cargo build --release
 ```
-
-On Wayland, and on desktops that already use Alt+Space, make a shortcut for `seek --toggle` in the desktop's keyboard settings. Without `tesseract`, everything but `/img` works. Local disks are scanned; network shares, and Windows drives in WSL, are not. Changes in your home folder show up live, the rest at the next start or *Rebuild file index*.
 
 Tests: `cargo test`, `node tests/lang.js` and `node tests/motion.js`
 
