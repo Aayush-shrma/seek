@@ -155,7 +155,10 @@ pub fn load_saved(file: &Path) {
         Some(part)
     };
     while let (Some(k), Some(mime), Some(png)) = (next(), next(), next()) {
-        keep(String::from_utf8_lossy(k).into_owned(), &Some((png.into(), if mime == b"image/svg+xml" { "image/svg+xml" } else { "image/png" })));
+        // SVGs are from before 0.3.12, which turns them into PNGs: they freeze the page
+        if mime == b"image/png" {
+            keep(String::from_utf8_lossy(k).into_owned(), &Some((png.into(), "image/png")));
+        }
     }
 }
 
@@ -239,10 +242,29 @@ pub fn load(target: &str, preview: bool) -> Icon {
     }
 }
 
+/// The picture as a PNG whose short side is `side` px. The page would need 190 MB for a 48 MP photo, and freezes for
+/// seconds on some apps' SVG icons.
+#[cfg(not(windows))]
+fn shrink(path: &Path, side: i32) -> Option<Vec<u8>> {
+    use gdk_pixbuf::Pixbuf;
+    let (_, w, h) = Pixbuf::file_info(path)?;
+    let s = side as f64 / w.min(h).max(1) as f64;
+    let s = if path.extension().is_some_and(|e| e == "svg") { s } else { s.min(1.0) };
+    let px = |n: i32| ((n as f64 * s).round() as i32).clamp(1, side * 20);
+    let p = Pixbuf::from_file_at_scale(path, px(w), px(h), true).ok()?;
+    p.apply_embedded_orientation().unwrap_or(p).save_to_bufferv("png", &[]).ok()
+}
+
 #[cfg(not(windows))]
 pub fn load(target: &str, preview: bool) -> Icon {
     if preview {
-        // shortcut: the whole picture, not a small one; read the desktop's thumbnail cache if big photos ever feel slow
+        if let Some(small) = shrink(Path::new(target), 112) {
+            return Some((small.into(), "image/png"));
+        }
+        // a type gdk-pixbuf has no loader for: let the page try the whole file, unless it's a big one
+        if std::fs::metadata(target).ok()?.len() > 2_000_000 {
+            return None;
+        }
         let mime = match Path::new(target).extension()?.to_str()?.to_ascii_lowercase().as_str() {
             "svg" => "image/svg+xml",
             "jpg" | "jpeg" => "image/jpeg",
@@ -256,6 +278,9 @@ pub fn load(target: &str, preview: bool) -> Icon {
     let text = std::fs::read_to_string(target).ok()?;
     let name = text.lines().find_map(|l| l.strip_prefix("Icon="))?.trim().to_string();
     let read = |p: &Path| -> Icon {
+        if let Some(small) = shrink(p, 64) {
+            return Some((small.into(), "image/png"));
+        }
         let mime = if p.extension()? == "svg" { "image/svg+xml" } else { "image/png" };
         Some((std::fs::read(p).ok()?.into(), mime))
     };

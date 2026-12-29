@@ -210,7 +210,7 @@ impl Content {
     }
 
     fn kinds(&self) -> (bool, bool) {
-        (self.ocr.load(Relaxed), self.pdf.load(Relaxed))
+        (self.ocr.load(Relaxed) && can_ocr(), self.pdf.load(Relaxed))
     }
 
     /// New folders or switches from Settings, applied without a restart. Files in removed folders drop out on the next pass;
@@ -283,6 +283,14 @@ impl Content {
         *self.status.lock().unwrap() = (s, args.iter().map(|a| a.to_string()).collect());
     }
 
+    fn done(&self) {
+        let (i, p) = self.counts();
+        if self.ocr.load(Relaxed) && !can_ocr() {
+            return self.set_status("Install tesseract-ocr and restart Seek to search the text in images", &[]);
+        }
+        self.set_status("Text found in {0} images and {1} PDFs · watching for new ones", &[&i, &p]);
+    }
+
     pub fn status(&self) -> String {
         let s = self.status.lock().unwrap();
         crate::lang::f(s.0, &s.1.iter().map(String::as_str).collect::<Vec<_>>())
@@ -292,9 +300,11 @@ impl Content {
     pub fn start(self: &Arc<Self>) {
         let (tx, rx) = mpsc::channel::<PathBuf>();
         *self.tx.lock().unwrap() = Some(tx);
-        self.watch();
         let me = self.clone();
-        std::thread::spawn(move || me.run(rx));
+        std::thread::spawn(move || {
+            me.watch(); // Linux needs a watch on every folder: too slow for the thread that opens the window
+            me.run(rx)
+        });
     }
 
     /// (Re)create one watcher per folder; each sends image/PDF paths (the indexer checks the switches).
@@ -326,6 +336,10 @@ impl Content {
             self.set_status("Content index could not open its database", &[]);
             return;
         };
+        if !can_ocr() {
+            // earlier versions noted these as read; without this they'd never be, even once tesseract is there
+            let _ = c.execute("DELETE FROM files WHERE kind = 'img' AND path NOT IN (SELECT path FROM docs)", []);
+        }
         loop {
             self.rescan.store(false, Relaxed);
             if let Err(e) = self.pass(&c, &rx) {
@@ -372,8 +386,7 @@ impl Content {
         for p in batch {
             let _ = self.index_one(c, &p, None);
         }
-        let (i, p) = self.counts();
-        self.set_status("Text found in {0} images and {1} PDFs · watching for new ones", &[&i, &p]);
+        self.done();
     }
 
     /// Read one file if it is new or changed since last time; drop it from the index if it's gone.
@@ -480,8 +493,7 @@ impl Content {
                 store(c, p, kind, mtime, &text)?;
             }
         }
-        let (i, p) = self.counts();
-        self.set_status("Text found in {0} images and {1} PDFs · watching for new ones", &[&i, &p]);
+        self.done();
         Ok(())
     }
 }
@@ -599,6 +611,12 @@ fn ink(px: &mut [u8], pass: u8) {
     }
 }
 
+/// Windows has its own OCR; Linux needs tesseract installed.
+fn can_ocr() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(windows) || *HAS.get_or_init(|| std::process::Command::new("tesseract").arg("--version").output().is_ok())
+}
+
 #[cfg(windows)]
 pub fn ocr_image(path: &str) -> String {
     use windows::core::HSTRING;
@@ -649,12 +667,35 @@ pub fn ocr_image(path: &str) -> String {
 
 #[cfg(not(windows))]
 pub fn ocr_image(path: &str) -> String {
-    std::process::Command::new("tesseract")
-        .args([path, "stdout"])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
+    use gdk_pixbuf::Pixbuf;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut small = None;
+    if let Some((_, w, h)) = Pixbuf::file_info(path) {
+        let (w, h) = (w as u32, h as u32);
+        if is_icon(w, h) {
+            return String::new();
+        }
+        let to = ocr_size(w, h, 10_000);
+        if to != (w, h) {
+            // tesseract finds nothing in letters hundreds of pixels tall
+            small = Pixbuf::from_file_at_scale(path, to.0 as i32, to.1 as i32, true).ok().and_then(|p| p.save_to_bufferv("png", &[("compression", "1")]).ok());
+        }
+    }
+    let run = || -> std::io::Result<String> {
+        let mut child = Command::new("nice")
+            .args(["-n", "19", "tesseract", if small.is_some() { "stdin" } else { path }, "stdout"])
+            .env("OMP_THREAD_LIMIT", "1") // it would take 4 cores per image, and hardly get faster
+            .stdin(if small.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        if let (Some(mut to), Some(png)) = (child.stdin.take(), &small) {
+            let _ = to.write_all(png); // it reads all of it before it writes
+        }
+        Ok(String::from_utf8_lossy(&child.wait_with_output()?.stdout).into_owned())
+    };
+    run().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -828,6 +869,7 @@ mod real_files {
 
     /// What a new install does, over and over: does RAM settle or keep growing?
     /// SEEK_DIR=<folder of pictures> cargo test --release soak -- --ignored --nocapture
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn soak() {
@@ -860,6 +902,7 @@ mod real_files {
     }
 
     /// SEEK_DIR=<folder of screenshots> cargo test --release ocr_memory -- --ignored --nocapture
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn ocr_memory() {

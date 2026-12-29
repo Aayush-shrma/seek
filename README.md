@@ -1,7 +1,7 @@
 # Seek
 
 One search bar for everything: apps, every file and folder on your drives, the text inside images (OCR) and PDFs, plus math, web search, shell commands and system commands.
-Press **Alt+Space**. Runs on Windows and Linux (Tauri: Rust backend + HTML UI).
+Press **Alt+Space**. Made for Windows; Linux is experimental and has to be [built from source](#build) (Tauri: Rust backend + HTML UI).
 
 <p align="center">
   <img src="docs/demo-1080p.webp" alt="Seek over a colourful wallpaper: typing finds Spotify, Discord and Paint, /img ramen finds photos with that word in them, and /pdf powerhouse finds the page of a PDF that says it" width="100%">
@@ -137,7 +137,7 @@ sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
 cargo build --release
 ```
 
-On Wayland, global hotkeys can't be grabbed by apps: bind a key in your desktop's keyboard settings to run `seek --toggle`.
+On Wayland, and on desktops that already use Alt+Space, make a shortcut for `seek --toggle` in the desktop's keyboard settings. Without `tesseract`, everything but `/img` works. Local disks are scanned; network shares, and Windows drives in WSL, are not. Changes in your home folder show up live, the rest at the next start or *Rebuild file index*.
 
 Tests: `cargo test`, `node tests/lang.js` and `node tests/motion.js`
 

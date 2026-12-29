@@ -391,8 +391,22 @@ pub fn lower_terms(q: &str) -> Vec<Vec<u8>> {
     q.split_whitespace().map(|t| t.as_bytes().to_ascii_lowercase()).collect()
 }
 
-fn skip_dir(p: &Path) -> bool {
-    cfg!(unix) && ["/proc", "/sys", "/dev", "/run", "/snap", "/tmp"].iter().any(|s| p == Path::new(s))
+/// Folders the scan of `/` stays out of: the system's own, and drives that aren't local disks (a network share or
+/// WSL's /mnt/c can take hours). A disk mounted twice is read once.
+fn skipped(mounts: &str) -> HashSet<PathBuf> {
+    const DISKS: &[&str] = &["ext2", "ext3", "ext4", "btrfs", "xfs", "zfs", "f2fs", "jfs", "bcachefs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk", "fuse.mergerfs"];
+    let mut last: BTreeMap<PathBuf, (String, bool)> = BTreeMap::new(); // a mount hides an earlier one at the same place
+    for line in mounts.lines() {
+        let Some((left, right)) = line.split_once(" - ") else { continue };
+        let left: Vec<&str> = left.split(' ').collect();
+        let [_, _, dev, inside, at, ..] = left[..] else { continue };
+        let at = ["\\040", " ", "\\011", "\t", "\\012", "\n", "\\134", "\\"].chunks(2).fold(at.to_string(), |s, c| s.replace(c[0], c[1]));
+        last.insert(at.into(), (format!("{dev} {inside}"), right.split(' ').next().is_some_and(|t| DISKS.contains(&t))));
+    }
+    let mut seen = HashSet::new(); // sorted, so `/` comes first and stays
+    let mut out: HashSet<PathBuf> = last.into_iter().filter(|(_, (id, disk))| !(seen.insert(id.clone()) && *disk)).map(|(at, _)| at).collect();
+    out.extend(["/proc", "/sys", "/dev", "/run", "/snap", "/tmp"].map(PathBuf::from));
+    out
 }
 
 /// `like`: the previous index, to size the arrays up front instead of doubling past the final size.
@@ -406,15 +420,18 @@ pub fn build(roots: &[PathBuf], progress: &AtomicUsize, like: Option<&Index>) ->
         ix.parent.to_mut().reserve_exact(n);
         ix.pen.to_mut().reserve_exact(n);
     }
+    let skip = if cfg!(windows) { HashSet::new() } else { skipped(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()) };
+    let skip = Arc::new(skip);
     for root in roots {
+        let skip = skip.clone();
         // jwalk yields depth-first, so an entry's parent is the latest folder one level up: a stack, not a path map
         let mut stack = vec![ix.push_folder(root.to_string_lossy().as_bytes(), NONE)];
         // the walk is disk-bound: 4 threads are as fast as 12 and queue fewer listings in memory
         let walk = jwalk::WalkDir::new(root).parallelism(jwalk::Parallelism::RayonNewPool(4))
             .skip_hidden(false)
             .follow_links(false)
-            .process_read_dir(|_, _, _, children| {
-                children.retain(|c| c.as_ref().map(|e| !skip_dir(&e.path())).unwrap_or(false));
+            .process_read_dir(move |_, _, _, children| {
+                children.retain(|c| c.as_ref().is_ok_and(|e| skip.is_empty() || !e.file_type.is_dir() || !skip.contains(&e.path())));
                 // files first: the index needs them right after their folder, before any subfolder
                 children.sort_by_key(|c| c.as_ref().is_ok_and(|e| e.file_type.is_dir()));
             });
@@ -571,6 +588,8 @@ impl Files {
             d.removed.retain(|_, t| *t >= started);
             drop(d);
             me.building.store(false, Relaxed);
+            #[cfg(not(windows))]
+            crate::trim_memory(); // what the scan used
         });
     }
 
@@ -597,6 +616,9 @@ impl Files {
                     self.unwatched.store(true, Relaxed);
                 }
             }
+        }
+        if !self.on.load(Relaxed) {
+            self.watchers.lock().unwrap().clear(); // switched off meanwhile
         }
         let me = Arc::downgrade(self);
         std::thread::spawn(move || Files::follow(me, rx));
@@ -805,6 +827,23 @@ mod tests {
         assert_eq!(old.path(find(&old, "out")[0].0), Path::new("C:\\").join("Out.txt"));
         assert_eq!(old.path(find(&old, "in.")[0].0), Path::new("C:\\").join("Sub").join("in.txt"));
         let _ = std::fs::remove_file(f);
+    }
+
+    #[test]
+    fn only_local_disks_are_scanned() {
+        let skip = skipped("22 1 8:2 / / rw shared:1 - ext4 /dev/sda2 rw\n\
+            23 22 8:3 / /home rw - ext4 /dev/sda3 rw\n\
+            24 22 0:50 / /mnt/nas rw - nfs4 nas:/x rw\n\
+            25 22 0:51 / /mnt/c rw - 9p C: rw\n\
+            26 22 8:17 / /media/me/My\\040Disk rw - ntfs3 /dev/sdb1 rw\n\
+            27 22 8:3 / /srv/again rw - ext4 /dev/sda3 rw\n\
+            28 22 0:52 / /mnt/usb rw - autofs x rw\n\
+            29 28 8:33 / /mnt/usb rw - vfat /dev/sdc1 rw\n\
+            30 22 0:53 / /home/me/My\\040Cloud rw - fuse.rclone r: rw\n\
+            broken line");
+        let has = |p: &str| skip.contains(Path::new(p));
+        assert!(["/mnt/nas", "/mnt/c", "/srv/again", "/home/me/My Cloud", "/proc", "/tmp"].into_iter().all(has));
+        assert!(!["/", "/home", "/media/me/My Disk", "/mnt/usb"].into_iter().any(has));
     }
 
     /// The threaded search must return exactly what checking every name one by one does.

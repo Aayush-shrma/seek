@@ -948,7 +948,16 @@ fn set_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
     let s = hotkey.parse::<Shortcut>().map_err(|e| f("\"{0}\" isn't a valid shortcut: {1}", &[hotkey, &e.to_string()]))?;
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
-    gs.register(s).map_err(|e| f("{0} is taken by another app (Flow Launcher, PowerToys…?): {1}", &[hotkey, &e.to_string()]))
+    let bad = |e: String| if cfg!(windows) {
+        f("{0} is taken by another app (Flow Launcher, PowerToys…?): {1}", &[hotkey, &e])
+    } else {
+        f("{0} is taken by your desktop. Pick another one, or make a shortcut for this command in its keyboard settings: seek --toggle", &[hotkey])
+    };
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        // registering "works" there, through XWayland, but the keys only arrive while an X11 window has the focus
+        return Err(t("Wayland doesn't let apps set shortcuts. In your desktop's keyboard settings, make one for this command: seek --toggle").into());
+    }
+    gs.register(s).map_err(|e| bad(e.to_string()))
 }
 
 #[tauri::command]
@@ -1093,6 +1102,14 @@ fn trim_memory() {
         use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
         use windows::Win32::System::Threading::GetCurrentProcess;
         let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
+    // glibc keeps what was freed until it's asked
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        unsafe { malloc_trim(0) };
     }
 }
 
@@ -1245,7 +1262,13 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     core.content.readers.store(cfg.readers(), Relaxed);
     core.files.rebuild();
-    core.files.watch();
+    if cfg!(windows) {
+        core.files.watch();
+    } else {
+        // Linux needs a watch on every single folder in home: too slow to wait for
+        let core = core.clone();
+        std::thread::spawn(move || core.files.watch());
+    }
     {
         let core = core.clone();
         let cache = data_dir.join("apps.json");
@@ -1387,11 +1410,19 @@ fn main() {
         }
         return;
     }
+    // WebKit's GPU path doubles the RAM the bar needs (96 MB instead of 48), and stays blank on some NVIDIA drivers
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+        unsafe { std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1") }; // no other thread runs yet
+    }
     tauri::Builder::default()
         // opening Seek again (Start Menu, or Seek's own search result) shows Settings;
         // `seek --toggle` (e.g. a desktop keybinding on Wayland) toggles the bar
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if args.iter().any(|a| a == "--toggle") {
+                if let Some(core) = app.try_state::<Arc<Core>>() {
+                    *core.hotkey_error.lock().unwrap() = None; // the desktop's own shortcut works, no need to complain
+                }
                 toggle(app)
             } else {
                 open_settings(app)

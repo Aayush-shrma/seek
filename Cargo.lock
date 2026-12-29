@@ -3569,6 +3569,7 @@ dependencies = [
  "arboard",
  "dirs 7.0.0",
  "emojis",
+ "gdk-pixbuf",
  "jwalk",
  "memchr",
  "memmap2",

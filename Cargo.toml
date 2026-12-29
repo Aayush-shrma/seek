@@ -28,6 +28,10 @@ ureq = "3"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[target."cfg(not(windows))".dependencies]
+# the version GTK already uses, for small previews
+gdk-pixbuf = "0.22"
+
 [target."cfg(windows)".dependencies]
 # same versions Tauri already uses, for WebView2's memory target
 webview2-com = "0.39.1"
