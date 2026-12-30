@@ -260,7 +260,8 @@ impl Index {
         // The header only checked the size: a bad sector or a copy cut short can leave the right size with
         // impossible contents. Refuse the cache here (the caller rescans) instead of panicking or looping later.
         if names > 0 {
-            if lower[0] != 0 || folders == 0 {
+            // every file is found through the folder before it, so the first entry has to be a folder
+            if lower[0] != 0 || folder.first() != Some(&1) {
                 return None;
             }
             let mut prev = 0usize;
@@ -530,6 +531,9 @@ struct Delta {
 
 impl Delta {
     fn add(&mut self, p: &Path, t: Instant) {
+        if p.to_str().is_none() {
+            return; // not UTF-8: skipped by `build` too
+        }
         self.added.insert(p.to_path_buf(), (t, path_pen(p)));
     }
     fn remove(&mut self, p: &Path, t: Instant) {
@@ -893,6 +897,12 @@ mod tests {
         check("first byte not zero", &|b| b[off_lower] = b'x');
         check("folder not increasing", &|b| put(b, off_folder + 4, u32_at(b, off_folder)));
         check("folder at zero", &|b| put(b, off_folder, 0));
+        check("first entry not a folder", &|b| {
+            let second = u32_at(b, off_folder + 4);
+            put(b, off_folder, second);
+            put(b, off_folder + 4, u32_at(b, off_folder + 8));
+            put(b, off_folder + 8, names as u32 - 9); // world.txt
+        });
         check("folder past names", &|b| put(b, off_folder, names as u32));
         check("folder name not after separator", &|b| {
             let at = u32_at(b, off_folder + 4) as usize;
@@ -930,6 +940,9 @@ mod tests {
             let p = ix.path(at);
             assert!(p.exists(), "every indexed path is a real one: {p:?}");
         }
+        let mut d = Delta::default();
+        d.add(&bad_dir.join("hidden.txt"), Instant::now());
+        assert!(d.added.is_empty(), "nor is it added by the watcher");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
