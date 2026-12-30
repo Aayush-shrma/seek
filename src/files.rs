@@ -257,6 +257,26 @@ impl Index {
         let parent = part(&map, &mut at, folders);
         let pen = part(&map, &mut at, folders);
         let lower = part(&map, &mut at, names);
+        // The header only checked the size: a bad sector or a copy cut short can leave the right size with
+        // impossible contents. Refuse the cache here (the caller rescans) instead of panicking or looping later.
+        if names > 0 {
+            // every file is found through the folder before it, so the first entry has to be a folder
+            if lower[0] != 0 || folder.first() != Some(&1) {
+                return None;
+            }
+            let mut prev = 0usize;
+            for (i, &f) in folder.iter().enumerate() {
+                let f = f as usize;
+                if f <= prev || f >= names || lower[f - 1] != 0 {
+                    return None;
+                }
+                prev = f;
+                let parent = parent[i];
+                if parent != NONE && parent as usize >= i {
+                    return None;
+                }
+            }
+        }
         Some(Index { lower, upper, folder, parent, pen, count, _map: Some(map) })
     }
 
@@ -423,9 +443,11 @@ pub fn build(roots: &[PathBuf], progress: &AtomicUsize, like: Option<&Index>) ->
     let skip = if cfg!(windows) { HashSet::new() } else { skipped(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()) };
     let skip = Arc::new(skip);
     for root in roots {
+        // A root that is not UTF-8 cannot be stored without corrupting its path: skip the whole root.
+        let Some(root_name) = root.to_str() else { continue };
         let skip = skip.clone();
         // jwalk yields depth-first, so an entry's parent is the latest folder one level up: a stack, not a path map
-        let mut stack = vec![ix.push_folder(root.to_string_lossy().as_bytes(), NONE)];
+        let mut stack = vec![ix.push_folder(root_name.as_bytes(), NONE)];
         // the walk is disk-bound: 4 threads are as fast as 12 and queue fewer listings in memory
         let walk = jwalk::WalkDir::new(root).parallelism(jwalk::Parallelism::RayonNewPool(4))
             .skip_hidden(false)
@@ -435,13 +457,27 @@ pub fn build(roots: &[PathBuf], progress: &AtomicUsize, like: Option<&Index>) ->
                 // files first: the index needs them right after their folder, before any subfolder
                 children.sort_by_key(|c| c.as_ref().is_ok_and(|e| e.file_type.is_dir()));
             });
+        let mut skip_subtree: Option<usize> = None;
         for e in walk.into_iter().flatten() {
             if e.depth == 0 {
                 continue;
             }
+            if let Some(skipped) = skip_subtree {
+                if e.depth > skipped {
+                    continue; // still inside a folder whose name was skipped
+                }
+                skip_subtree = None;
+            }
             stack.truncate(e.depth);
             let Some(&pid) = stack.last() else { continue };
-            let name = e.file_name.to_string_lossy();
+            // A lossy name is not the file on disk (and two names can collapse into one): skip the entry,
+            // and for a folder its whole subtree.
+            let Some(name) = e.file_name.to_str() else {
+                if e.file_type.is_dir() {
+                    skip_subtree = Some(e.depth);
+                }
+                continue;
+            };
             if e.file_type.is_dir() {
                 stack.push(ix.push_folder(name.as_bytes(), pid));
             } else {
@@ -495,6 +531,9 @@ struct Delta {
 
 impl Delta {
     fn add(&mut self, p: &Path, t: Instant) {
+        if p.to_str().is_none() {
+            return; // not UTF-8: skipped by `build` too
+        }
         self.added.insert(p.to_path_buf(), (t, path_pen(p)));
     }
     fn remove(&mut self, p: &Path, t: Instant) {
@@ -827,6 +866,84 @@ mod tests {
         assert_eq!(old.path(find(&old, "out")[0].0), Path::new("C:\\").join("Out.txt"));
         assert_eq!(old.path(find(&old, "in.")[0].0), Path::new("C:\\").join("Sub").join("in.txt"));
         let _ = std::fs::remove_file(f);
+    }
+
+    /// A cache of the right size with corrupt contents must be refused, not trusted.
+    #[test]
+    fn corrupt_cache_is_refused() {
+        let mut ix = Index::default();
+        let root = ix.push_folder(b"/", NONE);
+        let a = ix.push_folder(b"aaa", root);
+        ix.push_folder(b"bbb", a);
+        ix.push_file(b"hello.txt");
+        ix.push_file(b"world.txt");
+        let f = std::env::temp_dir().join(format!("seek-corrupt-{}.idx", std::process::id()));
+        ix.save(&f).unwrap();
+        assert!(Index::map(&f).is_some(), "the intact cache is accepted");
+        let bytes = std::fs::read(&f).unwrap();
+        let (names, folders) = (ix.lower.len(), ix.folder.len());
+        let words = names.div_ceil(64);
+        let (off_folder, off_parent, off_lower) = (HEAD + words * 8, HEAD + words * 8 + folders * 4, HEAD + words * 8 + folders * 10);
+        let u32_at = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+        let check = |what: &str, edit: &dyn Fn(&mut Vec<u8>)| {
+            let mut b = bytes.clone();
+            edit(&mut b);
+            let p = std::env::temp_dir().join(format!("seek-corrupt-{}-{}.idx", std::process::id(), what.replace(' ', "-")));
+            std::fs::write(&p, &b).unwrap();
+            assert!(Index::map(&p).is_none(), "{what}: must be refused");
+            let _ = std::fs::remove_file(p);
+        };
+        let put = |b: &mut Vec<u8>, off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        check("first byte not zero", &|b| b[off_lower] = b'x');
+        check("folder not increasing", &|b| put(b, off_folder + 4, u32_at(b, off_folder)));
+        check("folder at zero", &|b| put(b, off_folder, 0));
+        check("first entry not a folder", &|b| {
+            let second = u32_at(b, off_folder + 4);
+            put(b, off_folder, second);
+            put(b, off_folder + 4, u32_at(b, off_folder + 8));
+            put(b, off_folder + 8, names as u32 - 9); // world.txt
+        });
+        check("folder past names", &|b| put(b, off_folder, names as u32));
+        check("folder name not after separator", &|b| {
+            let at = u32_at(b, off_folder + 4) as usize;
+            b[off_lower + at - 1] = b'x';
+        });
+        check("parent at itself", &|b| put(b, off_parent + 4, 1));
+        check("parent past table", &|b| put(b, off_parent + 4, folders as u32 + 5));
+        let _ = std::fs::remove_file(&f);
+    }
+
+    /// Names that are not UTF-8 are skipped with their subtree, so no stored path is a lossy one.
+    #[cfg(unix)]
+    #[test]
+    fn build_skips_names_that_are_not_utf8() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let dir = std::env::temp_dir().join(format!("seek-nonutf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("plain")).unwrap();
+        std::fs::write(dir.join("keep.txt"), "x").unwrap();
+        std::fs::write(dir.join("plain").join("note.txt"), "x").unwrap();
+        std::fs::write(dir.join(OsString::from_vec(b"bad\xff.txt".to_vec())), "x").unwrap();
+        let bad_dir = dir.join(OsString::from_vec(b"bad\xffdir".to_vec()));
+        std::fs::create_dir_all(bad_dir.join("nested")).unwrap();
+        std::fs::write(bad_dir.join("hidden.txt"), "x").unwrap();
+        std::fs::write(bad_dir.join("nested").join("deep.txt"), "x").unwrap();
+        let ix = build(std::slice::from_ref(&dir), &AtomicUsize::new(0), None);
+        let find = |q: &str| ix.find(&Query::new(&lower_terms(q)), 20);
+        assert_eq!(find("keep").len(), 1);
+        assert_eq!(find("note").len(), 1);
+        assert!(find("bad").is_empty(), "a name that is not UTF-8 is not indexed");
+        assert!(find("hidden").is_empty(), "the subtree of a skipped folder is not indexed");
+        assert!(find("deep").is_empty());
+        for (at, _) in find("txt") {
+            let p = ix.path(at);
+            assert!(p.exists(), "every indexed path is a real one: {p:?}");
+        }
+        let mut d = Delta::default();
+        d.add(&bad_dir.join("hidden.txt"), Instant::now());
+        assert!(d.added.is_empty(), "nor is it added by the watcher");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -399,7 +399,9 @@ impl Content {
 
     /// (kind, modified) if the file has to be read.
     fn wants(&self, c: &Connection, p: &Path, known: Option<i64>) -> rusqlite::Result<Option<(&'static str, i64)>> {
-        let ps = p.to_string_lossy().to_string();
+        // A path that is not UTF-8 cannot be stored without turning its bad bytes into U+FFFD, which is not the
+        // file on disk: skip it instead of indexing a path that cannot be opened.
+        let Some(ps) = p.to_str() else { return Ok(None) };
         let (ocr, pdf) = self.kinds();
         let Some(kind) = kind_of(p, ocr, pdf) else { return Ok(None) };
         let md = match std::fs::metadata(p) {
@@ -407,8 +409,8 @@ impl Content {
             _ => {
                 let roots = self.roots.read().unwrap().clone();
                 if gone(p, &roots, &offline(&roots)) {
-                    c.execute("DELETE FROM files WHERE path=?1", [&ps])?;
-                    c.execute("DELETE FROM docs WHERE path=?1", [&ps])?;
+                    c.execute("DELETE FROM files WHERE path=?1", [ps])?;
+                    c.execute("DELETE FROM docs WHERE path=?1", [ps])?;
                 }
                 return Ok(None);
             }
@@ -420,7 +422,7 @@ impl Content {
         let mtime = mtime_of(&md);
         let known = match known {
             Some(k) => Some(k),
-            None => c.query_row("SELECT mtime FROM files WHERE path=?1", [&ps], |r| r.get(0)).optional()?,
+            None => c.query_row("SELECT mtime FROM files WHERE path=?1", [ps], |r| r.get(0)).optional()?,
         };
         Ok((known != Some(mtime)).then_some((kind, mtime)))
     }
@@ -445,9 +447,9 @@ impl Content {
                     continue;
                 }
                 let Ok(md) = e.metadata() else { continue };
-                let ps = p.to_string_lossy().to_string();
+                let Some(ps) = p.to_str() else { continue }; // not UTF-8: not the file on disk
                 let mtime = mtime_of(&md);
-                if seen.insert(ps.clone()) && known.get(&ps) != Some(&mtime) {
+                if seen.insert(ps.to_string()) && known.get(ps) != Some(&mtime) {
                     todo.push((mtime, p));
                 }
             }
@@ -479,7 +481,7 @@ impl Content {
             n += some.len();
             let mut read = vec![];
             for p in &some {
-                read.extend(self.wants(c, p, known.get(&*p.to_string_lossy()).copied())?.map(|(kind, mtime)| (p, kind, mtime)));
+                read.extend(self.wants(c, p, p.to_str().and_then(|s| known.get(s).copied()))?.map(|(kind, mtime)| (p, kind, mtime)));
             }
             // reading is the slow part and runs side by side; the database is written one at a time
             let text: Vec<String> = match read[..] {
@@ -499,8 +501,8 @@ impl Content {
 }
 
 fn read_text(p: &Path, kind: &str) -> String {
-    let ps = p.to_string_lossy();
-    let text = if kind == "img" { ocr_image(&ps) } else { pdf_text_isolated(&ps) };
+    let Some(ps) = p.to_str() else { return String::new() };
+    let text = if kind == "img" { ocr_image(ps) } else { pdf_text_isolated(ps) };
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -508,7 +510,7 @@ fn store(c: &Connection, p: &Path, kind: &str, mtime: i64, text: &str) -> rusqli
     if text.is_empty() && !p.exists() {
         return Ok(()); // its drive went away while it was being read: that's not a file without text
     }
-    let ps = p.to_string_lossy();
+    let Some(ps) = p.to_str() else { return Ok(()) }; // never store a lossy path
     // all or nothing: a quit in between must not mark a file as read without its text
     let t = c.unchecked_transaction()?;
     t.execute("DELETE FROM docs WHERE path=?1", [&ps])?;
@@ -780,6 +782,32 @@ mod tests {
         assert!(ct.search("bright", "pdf", 10)[0].snippet.contains("«bright»water"));
         drop(ct);
         let _ = std::fs::remove_file(db);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_are_skipped_not_stored_lossy() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let dir = std::env::temp_dir().join(format!("seek-content-nonutf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join(OsString::from_vec(b"bad\xff.pdf".to_vec()));
+        std::fs::write(&bad, b"%PDF-1.4").unwrap();
+        let ct = Content::new(dir.join("t.db"), vec![dir.clone()], false, true);
+        let c = open_db(&ct.db).unwrap();
+        let count = || c.query_row("SELECT count(*) FROM files", [], |r| r.get::<_, i64>(0)).unwrap();
+        assert!(ct.wants(&c, &bad, None).unwrap().is_none(), "a path that is not UTF-8 is skipped");
+        ct.index_one(&c, &bad, None).unwrap();
+        store(&c, &bad, "pdf", 1, "invoice").unwrap();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        ct.pass(&c, &rx).unwrap();
+        assert_eq!(count(), 0, "nothing is stored for a name that is not UTF-8");
+        let ok = dir.join("ok.pdf");
+        std::fs::write(&ok, b"%PDF-1.4").unwrap();
+        assert!(ct.wants(&c, &ok, None).unwrap().is_some(), "a UTF-8 path is still read");
+        drop((c, ct));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
