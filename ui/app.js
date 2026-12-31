@@ -69,7 +69,10 @@ const EXT = {
 const iconUrl = (p) => (info.os === 'windows' ? 'http://icon.localhost/' : 'icon://localhost/') + encodeURIComponent(p);
 // real shell icon; on failure swap in the glyph
 const realIcon = (p, glyph, cls = '') => !info.icons ? svg(glyph) :
-  `<img class="${cls}" src="${p}" draggable="false" onerror="this.outerHTML=this.dataset.g" data-g="${svg(glyph).replace(/"/g, '&quot;')}">`;
+  `<img class="${cls}" src="${p}" draggable="false" data-g="${svg(glyph).replace(/"/g, '&quot;')}">`;
+
+// here and not in an onerror attribute, which the page's CSP forbids; error events don't bubble, so on their way down
+document.addEventListener('error', (e) => { if (e.target.dataset?.g) e.target.outerHTML = e.target.dataset.g; }, true);
 
 function glyphFor(p) {
   for (const [k, re] of Object.entries(EXT)) if (re.test(p)) return k;

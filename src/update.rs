@@ -4,6 +4,17 @@ use serde::Serialize;
 const RELEASES: &str = "https://github.com/Aayush-shrma/seek/releases";
 const API: &str = "https://api.github.com/repos/Aayush-shrma/seek/releases";
 
+/// Its private half is only on the owner's PC, so nobody who gets into GitHub can make an update Seek installs.
+const KEY: &str = "RWTNiS9TncWaLVXu0ETYl8Hle7zZuLdgJJkZ4MipYxn/Zobhv/VjfhH6";
+
+/// Is `setup` the installer the owner signed for `version`? sign-release.ps1 signs it under its versioned name, so an old
+/// installer can't be passed off as a new one.
+#[cfg(any(windows, test))]
+fn signed(key: &str, setup: &[u8], sig: &str, version: &str) -> bool {
+    let (Ok(key), Ok(sig)) = (minisign_verify::PublicKey::from_base64(key), minisign_verify::Signature::decode(sig)) else { return false };
+    key.verify(setup, &sig, false).is_ok() && sig.trusted_comment().split('\t').any(|c| c == format!("file:Seek-setup-{version}.exe"))
+}
+
 #[derive(Serialize, Clone, Debug)]
 pub struct Release {
     pub version: String,
@@ -58,8 +69,14 @@ pub fn install(r: &Release) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let url = format!("{RELEASES}/download/v{}/Seek-setup.exe", r.version);
     let setup = std::env::temp_dir().join(format!("Seek-setup-{}.exe", r.version));
-    let mut res = ureq::get(url).header("User-Agent", "seek-updater").call().map_err(|e| crate::lang::f("Download failed: {0}", &[&e.to_string()]))?;
+    // first, so an update that isn't signed (yet) isn't downloaded every hour
+    let sig = ureq::get(format!("{url}.minisig")).header("User-Agent", "seek-updater").call().and_then(|mut r| r.body_mut().read_to_string());
+    let sig = sig.map_err(|e| crate::lang::f("Couldn't get the update's signature: {0}", &[&e.to_string()]))?;
+    let mut res = ureq::get(&url).header("User-Agent", "seek-updater").call().map_err(|e| crate::lang::f("Download failed: {0}", &[&e.to_string()]))?;
     let bytes = res.body_mut().with_config().limit(200 << 20).read_to_vec().map_err(|e| crate::lang::f("Download failed: {0}", &[&e.to_string()]))?;
+    if !signed(KEY, &bytes, &sig, &r.version) {
+        return Err(crate::lang::t("The update's signature is wrong, so it wasn't installed").into());
+    }
     std::fs::write(&setup, bytes).map_err(|e| e.to_string())?;
     let run = |flags| std::process::Command::new(&setup).args(["/S", "/R", "/ARGS", "--hidden"]).creation_flags(flags).spawn();
     // DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB: outlive Seek even if it runs in a kill-on-close job; retry without breakaway where a job forbids it
@@ -86,6 +103,19 @@ mod tests {
         assert_eq!(super::version_in("https://github.com/Aayush-shrma/seek/releases/tag/v0.3.2"), Some("0.3.2"));
         assert_eq!(super::version_in("https://github.com/Aayush-shrma/seek/releases"), None);
         assert_eq!(super::version_in("https://github.com/x/releases/tag/v../../evil"), None);
+    }
+
+    #[test]
+    fn only_signed_updates() {
+        // made with a throwaway key
+        let key = "RWQxYHMKS57PV6MvAFshi0kpbkIK//NNJvj80VnMlj34f5G0h1z1AZAI";
+        let sig = "untrusted comment: signature from tauri secret key\nRUQxYHMKS57PV8t0vzGtOwAJYjYbAzEW/hgcisL7f4Jp1g4jnEQtFzkaVtTImvb/UReRbO4IkKVsdsC5XXt0xds8TNtyqx8JYw0=\ntrusted comment: timestamp:1798701010\tfile:Seek-setup-1.2.3.exe\nreSCIGBTzVEbNg7dBDWMJINBCWam08E23TPDL0fZDcRHBDpYiRpZ0Esa6WMy+b7XHh00Ko2k0fq/quXvFptIDg==\n";
+        assert!(super::signed(key, b"fake installer", sig, "1.2.3"));
+        assert!(!super::signed(key, b"fake installer", sig, "1.2.4"), "an old installer under a new version");
+        assert!(!super::signed(key, b"Fake installer", sig, "1.2.3"), "changed");
+        assert!(!super::signed(super::KEY, b"fake installer", sig, "1.2.3"), "someone else's key");
+        assert!(!super::signed(key, b"fake installer", "Not Found", "1.2.3"));
+        assert!(minisign_verify::PublicKey::from_base64(super::KEY).is_ok());
     }
 
     /// cargo test --release live_latest -- --ignored --nocapture

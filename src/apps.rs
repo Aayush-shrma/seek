@@ -269,6 +269,9 @@ fn typo(name: &str, words: &[&str], q: &str) -> Option<i32> {
     let mut best: Option<i32> = None;
     for cand in words.iter().copied().chain(std::iter::once(name)) {
         let c: Vec<char> = cand.chars().collect();
+        if q.len() > c.len() + max {
+            continue; // can't be within `max`; a long pasted text would take seconds
+        }
         // whole word, or its first |q| chars (±1 so an extra/missing letter still lines up)
         let full = edits(&q, &c);
         let prefix = (q.len().saturating_sub(1)..=q.len() + 1).filter(|&n| n < c.len()).map(|n| edits(&q, &c[..n])).min().unwrap_or(usize::MAX);
@@ -316,6 +319,7 @@ mod tests {
         assert_eq!(score("notepad", "zzzz"), None);
         assert_eq!(score("paint", "pain"), Some(160 - 5 / 4), "exact paths untouched");
         assert_eq!(score("word", "wxd"), None, "short queries stay strict");
+        assert!(score("terminal", "terminalxx").is_some() && score("terminal", "terminalxxx").is_none(), "2 letters too many at most");
     }
     #[test]
     fn meaning() {
