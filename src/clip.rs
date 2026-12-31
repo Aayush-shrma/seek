@@ -91,14 +91,15 @@ impl Clips {
                 if now == last && now.is_some() {
                     continue;
                 }
-                if private() {
+                if now.is_some() && private() {
                     last = now;
                     continue;
                 }
                 match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
                     // still the version checked above, not a password copied since
                     Ok(t) if version() == now && me.is_on() => {
-                        if now.is_some() || me.list.lock().unwrap().first().is_none_or(|c| c.text != t) {
+                        // without versions the check comes after reading, so a password copied in between isn't missed
+                        if now.is_some() || me.list.lock().unwrap().first().is_none_or(|c| c.text != t) && !private() {
                             me.add(t);
                         }
                         last = now;
@@ -129,8 +130,33 @@ fn private() -> bool {
             .into_iter()
             .any(|f| unsafe { IsClipboardFormatAvailable(RegisterClipboardFormatW(f)) }.is_ok())
     }
+    // not known for sure: leave it alone
     #[cfg(not(windows))]
-    false
+    targets().is_none_or(|(all, hint)| all.contains(&hint))
+}
+
+/// The types the clipboard's owner offers, and the one KeePassXC and others add to passwords. Through X11 (XWayland on
+/// Wayland), like arboard reads the text. None: no answer.
+#[cfg(not(windows))]
+fn targets() -> Option<(Vec<u32>, u32)> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::{xproto::*, Event};
+    let (c, screen) = x11rb::connect(None).ok()?;
+    let atom = |n: &str| Some(c.intern_atom(false, n.as_bytes()).ok()?.reply().ok()?.atom);
+    let (clipboard, targets, hint) = (atom("CLIPBOARD")?, atom("TARGETS")?, atom("x-kde-passwordManagerHint")?);
+    let w = c.generate_id().ok()?;
+    c.create_window(0, w, c.setup().roots[screen].root, 0, 0, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &CreateWindowAux::new()).ok()?;
+    c.convert_selection(w, clipboard, targets, targets, x11rb::CURRENT_TIME).ok()?;
+    c.flush().ok()?;
+    let end = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < end {
+        match c.poll_for_event().ok()? {
+            Some(Event::SelectionNotify(e)) if e.property == x11rb::NONE => return None,
+            Some(Event::SelectionNotify(_)) => return Some((c.get_property(false, w, targets, AtomEnum::ANY, 0, 4096).ok()?.reply().ok()?.value32()?.collect(), hint)),
+            _ => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+    None
 }
 
 fn ago(d: Duration) -> String {
@@ -145,6 +171,13 @@ fn ago(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Linux, with something on the clipboard: cargo test live_private -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_private() {
+        println!("private: {}, text: {:?}", private(), arboard::Clipboard::new().and_then(|mut c| c.get_text()));
+    }
 
     #[test]
     fn history() {

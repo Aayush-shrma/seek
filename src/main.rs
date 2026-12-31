@@ -300,9 +300,37 @@ fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
 struct History {
     #[serde(default)]
     opens: HashMap<String, u32>,
-    /// query → target → times picked. shortcut: grows with every distinct query; prune old ones if it ever gets big
-    #[serde(default)]
-    picks: HashMap<String, HashMap<String, u32>>,
+    /// query → target → times picked, the query used last at the end
+    #[serde(default, with = "in_order")]
+    picks: Vec<(String, HashMap<String, u32>)>,
+}
+
+/// `picks` as a JSON object, like in older versions, but in its own order.
+mod in_order {
+    use super::HashMap;
+    use serde::{de, Deserializer, Serializer};
+    type Picks = Vec<(String, HashMap<String, u32>)>;
+
+    pub fn serialize<S: Serializer>(p: &Picks, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map(p.iter().map(|(q, m)| (q, m)))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Picks, D::Error> {
+        struct V;
+        impl<'de> de::Visitor<'de> for V {
+            type Value = Picks;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a map")
+            }
+            fn visit_map<A: de::MapAccess<'de>>(self, mut a: A) -> Result<Picks, A::Error> {
+                let mut out = vec![];
+                while let Some(e) = a.next_entry()? {
+                    out.push(e);
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_map(V)
+    }
 }
 
 impl History {
@@ -311,9 +339,23 @@ impl History {
         serde_json::from_str(s).ok().or_else(|| serde_json::from_str(s).ok().map(|opens| History { opens, ..Default::default() }))
     }
 
+    fn pick(&mut self, q: String, key: &str) {
+        const MAX: usize = 1000;
+        let mut m = self.picks.iter().position(|(p, _)| *p == q).map(|at| self.picks.remove(at).1).unwrap_or_default();
+        *m.entry(key.into()).or_default() += 1;
+        self.picks.push((q, m));
+        let extra = self.picks.len().saturating_sub(MAX);
+        self.picks.drain(..extra);
+    }
+
+    /// The picks that count while `lq` is typed, looked up once per search instead of for every result.
+    fn related(&self, lq: &str) -> Vec<&HashMap<String, u32>> {
+        self.picks.iter().filter(|(sq, _)| sq.starts_with(lq) || (sq.len() >= 2 && lq.starts_with(sq.as_str()))).map(|(_, m)| m).collect()
+    }
+
     /// Ranking boost for `key` while `lq` is typed: picks made with a related query (one a prefix of the other) count most.
-    fn boost(&self, lq: &str, key: &str) -> i32 {
-        let picked: u32 = self.picks.iter().filter(|(sq, _)| sq.starts_with(lq) || (sq.len() >= 2 && lq.starts_with(sq.as_str()))).filter_map(|(_, m)| m.get(key)).sum();
+    fn boost(&self, related: &[&HashMap<String, u32>], key: &str) -> i32 {
+        let picked: u32 = related.iter().filter_map(|m| m.get(key)).sum();
         60 * picked.min(5) as i32 + 8 * self.opens.get(key).copied().unwrap_or(0).min(8) as i32
     }
 }
@@ -330,6 +372,8 @@ struct Core {
     home_path: PathBuf,
     clips: Arc<clip::Clips>,
     hotkey_error: Mutex<Option<String>>,
+    /// Settings is recording a new hotkey, so none is registered.
+    hotkey_paused: std::sync::atomic::AtomicBool,
     /// The latest keystroke the UI searched for (its `seq`); older file searches are skipped.
     newest: std::sync::atomic::AtomicU64,
     /// A newer release found by the background check.
@@ -441,6 +485,7 @@ impl Core {
         // before taking `history`: a slow file search must not hold the lock the next keystroke needs
         let file_hits = if with_files { self.files.search(q, max) } else { vec![] };
         let hist = self.history.lock().unwrap();
+        let related = hist.related(&lq);
         if let Some(v) = calc::eval(q) {
             out.push(item("calc", calc::fmt(v), t("Enter to copy the result"), calc::fmt(v), 10_000));
         }
@@ -463,7 +508,7 @@ impl Core {
             if let Some(s) = a.score(&lq) {
                 // apps beat files only on a real match; scattered letters ("goon" in "pgAdmin documentation") don't
                 let base = if s > 70 { 300 } else { 0 };
-                out.push(item("app", &a.name, "", &a.target, base + s + hist.boost(&lq, &a.target)));
+                out.push(item("app", &a.name, "", &a.target, base + s + hist.boost(&related, &a.target)));
             }
         }
         for (title, id, confirm) in actions::SYSTEM {
@@ -481,7 +526,7 @@ impl Core {
             let p = h.path.to_string_lossy().to_string();
             let sub = h.path.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
             let name = h.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.clone());
-            let b = hist.boost(&lq, &p);
+            let b = hist.boost(&related, &p);
             out.push(item(if h.dir { "dir" } else { "file" }, name, sub, p, h.score + b));
         }
         drop(hist);
@@ -543,11 +588,18 @@ impl Core {
         *h.opens.entry(key.to_string()).or_default() += 1;
         let q = q.trim().to_lowercase();
         if !q.is_empty() && !q.starts_with(['/', '>']) {
-            *h.picks.entry(q).or_default().entry(key.to_string()).or_default() += 1;
+            h.pick(q, key);
         }
-        if let Ok(s) = serde_json::to_string(&*h) {
-            let _ = write_whole(&self.history_path, &s);
-        }
+        drop(h);
+        let _ = self.save_history();
+    }
+
+    /// Writes without holding `history`, which every keystroke needs.
+    fn save_history(&self) -> Result<(), String> {
+        static ONE: Mutex<()> = Mutex::new(()); // the last one to write has the newest
+        let _one = ONE.lock().unwrap();
+        let s = serde_json::to_string(&*self.history.lock().unwrap()).map_err(|e| e.to_string())?;
+        write_whole(&self.history_path, &s).map_err(|e| e.to_string())
     }
 }
 
@@ -943,8 +995,16 @@ fn open_settings_at(app: &AppHandle, section: &str) {
     });
 }
 
-/// Make `hotkey` the global shortcut, replacing the current one.
+/// Make `hotkey` the global shortcut, replacing the current one, and remember whether that worked.
 fn set_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
+    let r = register_hotkey(app, hotkey);
+    let core = app.state::<Arc<Core>>();
+    core.hotkey_paused.store(false, Relaxed);
+    *core.hotkey_error.lock().unwrap() = r.clone().err();
+    r
+}
+
+fn register_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
     let s = hotkey.parse::<Shortcut>().map_err(|e| f("\"{0}\" isn't a valid shortcut: {1}", &[hotkey, &e.to_string()]))?;
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
@@ -984,12 +1044,14 @@ fn settings_get(app: AppHandle, core: State<'_, Arc<Core>>) -> serde_json::Value
 #[tauri::command]
 fn settings_save(app: AppHandle, core: State<'_, Arc<Core>>, cfg: Config) -> Result<(), String> {
     let old = core.cfg.read().unwrap().clone();
-    if cfg.hotkey != old.hotkey {
+    // also when the same one was recorded again: it may have been taken before
+    if cfg.hotkey != old.hotkey || core.hotkey_paused.load(Relaxed) {
         if let Err(e) = set_hotkey(&app, &cfg.hotkey) {
-            let _ = set_hotkey(&app, &old.hotkey);
+            if cfg.hotkey != old.hotkey {
+                let _ = set_hotkey(&app, &old.hotkey);
+            }
             return Err(e);
         }
-        *core.hotkey_error.lock().unwrap() = None;
     }
     // saved first: if that fails, nothing has changed yet
     let saved = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string()).and_then(|j| write_whole(&core.cfg_path, &j).map_err(|e| e.to_string()));
@@ -1031,10 +1093,19 @@ async fn pick_folder(window: WebviewWindow) -> Option<String> {
 #[tauri::command]
 fn hotkey_pause(app: AppHandle, core: State<'_, Arc<Core>>, on: bool) -> Result<(), String> {
     if on {
-        app.global_shortcut().unregister_all().map_err(|e| e.to_string())
-    } else {
-        set_hotkey(&app, &core.cfg.read().unwrap().hotkey)
+        core.hotkey_paused.store(true, Relaxed);
+        return app.global_shortcut().unregister_all().map_err(|e| e.to_string());
     }
+    resume_hotkey(&app, &core)
+}
+
+/// Ok or why the hotkey doesn't work. Registers it only if recording is still on.
+fn resume_hotkey(app: &AppHandle, core: &Core) -> Result<(), String> {
+    if core.hotkey_paused.load(Relaxed) {
+        let hotkey = core.cfg.read().unwrap().hotkey.clone();
+        return set_hotkey(app, &hotkey);
+    }
+    core.hotkey_error.lock().unwrap().clone().map_or(Ok(()), Err)
 }
 
 #[tauri::command]
@@ -1049,9 +1120,8 @@ fn maintenance(core: State<'_, Arc<Core>>, what: String) -> Result<(), String> {
         "reindex" => core.files.rebuild(),
         "rescan" => core.content.rescan_now(),
         "forget" => {
-            let mut h = core.history.lock().unwrap();
-            *h = History::default();
-            write_whole(&core.history_path, "{}").map_err(|e| e.to_string())?;
+            *core.history.lock().unwrap() = History::default();
+            core.save_history()?;
             let mut home = core.home.lock().unwrap();
             home.used.clear(); // pins were a choice, they stay
             core.save_home(&home);
@@ -1253,6 +1323,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         home_path,
         clips,
         hotkey_error: Mutex::new(None),
+        hotkey_paused: Default::default(),
         update: Mutex::new(None),
         newest: Default::default(),
         cfg_path,
@@ -1291,9 +1362,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         core.content.start();
     }
 
-    if let Err(e) = set_hotkey(app.handle(), &cfg.hotkey) {
-        *core.hotkey_error.lock().unwrap() = Some(e);
-    }
+    let _ = set_hotkey(app.handle(), &cfg.hotkey);
 
     let show = MenuItem::with_id(app, "show", "", true, None::<&str>)?;
     let reindex = MenuItem::with_id(app, "reindex", "", true, None::<&str>)?;
@@ -1461,6 +1530,10 @@ fn main() {
                     hide_bar(&w);
                 }
             }
+            // closed while recording a hotkey: the page can't bring the old one back any more
+            if let (WindowEvent::Destroyed, "settings", Some(core)) = (e, w.label(), w.app_handle().try_state::<Arc<Core>>()) {
+                let _ = resume_hotkey(w.app_handle(), &core);
+            }
             if let (WindowEvent::Focused(false), Some(w)) = (e, w.app_handle().get_webview_window("main").filter(|_| w.label() == "main")) {
                 hide_bar(&w);
             }
@@ -1549,10 +1622,17 @@ mod tests {
     fn learns_per_query() {
         let mut h = History::load(r#"{"C:\\x.exe": 3}"#).unwrap();
         assert_eq!(h.opens["C:\\x.exe"], 3, "v1 history still loads");
-        h.picks.entry("power".into()).or_default().insert("pwsh".into(), 2);
-        assert!(h.boost("pow", "pwsh") > h.boost("pow", "pptx"), "a prefix of the picked query");
-        assert!(h.boost("powershell", "pwsh") > 0, "a longer query");
-        assert_eq!(h.boost("chrome", "pwsh"), 0, "unrelated query");
+        h.pick("power".into(), "pwsh");
+        h.pick("power".into(), "pwsh");
+        let boost = |h: &History, q: &str, key: &str| h.boost(&h.related(q), key);
+        assert!(boost(&h, "pow", "pwsh") > boost(&h, "pow", "pptx"), "a prefix of the picked query");
+        assert!(boost(&h, "powershell", "pwsh") > 0, "a longer query");
+        assert_eq!(boost(&h, "chrome", "pwsh"), 0, "unrelated query");
+        (0..999).for_each(|i| h.pick(format!("n{i}"), "x"));
+        h.pick("power".into(), "pwsh");
+        (0..999).for_each(|i| h.pick(format!("m{i}"), "x"));
+        let h = History::load(&serde_json::to_string(&h).unwrap()).unwrap();
+        assert_eq!((h.picks.len(), h.picks[0].0.as_str(), h.picks[0].1["pwsh"]), (1000, "power", 3), "the oldest go first, also after a restart");
     }
 }
 

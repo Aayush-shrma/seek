@@ -77,8 +77,8 @@ pub fn terminal(dir: &Path, cmd: Option<&str>) -> R {
         let ps = if std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("pwsh.exe").is_file())) { "pwsh.exe" } else { "powershell.exe" };
         // readable, never -EncodedCommand: antivirus treats hidden commands as malware
         let args = cmd.map_or(vec!["-NoExit"], |c| vec!["-NoExit", "-Command", c]);
-        // a command skips wt.exe, which splits it at `;`; Windows still shows it in the default terminal
-        if cmd.is_none() && Command::new("wt.exe").arg("-d").arg(dir).arg(ps).args(&args).spawn().is_ok() {
+        // a command skips wt.exe, which splits it at `;`, and so does a folder with one in its name; Windows still shows it in the default terminal
+        if cmd.is_none() && !dir.to_string_lossy().contains(';') && Command::new("wt.exe").arg("-d").arg(dir).arg(ps).args(&args).spawn().is_ok() {
             return Ok(());
         }
         let mut c = Command::new(ps);

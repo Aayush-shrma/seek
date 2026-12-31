@@ -360,6 +360,8 @@
   "Couldn't reach GitHub: {0}": "No se pudo conectar con GitHub: {0}",
   "No release found on GitHub": "No se encontró ninguna versión en GitHub",
   "The update is already being downloaded": "La actualización ya se está descargando",
+  "Couldn't get the update's signature: {0}": "No se pudo obtener la firma de la actualización: {0}",
+  "The update's signature is wrong, so it wasn't installed": "La firma de la actualización no es correcta, así que no se instaló",
   "Download failed: {0}": "Error en la descarga: {0}",
   "No update to install; check first": "No hay ninguna actualización que instalar; búscala primero",
   "Help": "Ayuda",

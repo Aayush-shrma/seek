@@ -485,7 +485,12 @@
     $('find').oninput = (e) => find(e.target.value);
 
     // ---------- general ----------
-    const showKeys = (combo) => ($('hk').innerHTML = combo.split('+').map((k) => `<kbd>${k === 'Super' ? (win ? 'Win' : 'Super') : k}</kbd>`).join(''));
+    const showKeys = (combo) => $('hk').replaceChildren(...combo.split('+').map((k) => Object.assign(document.createElement('kbd'), { textContent: k === 'Super' && win ? 'Win' : k })));
+    function hotkeyState(err) {
+      $('hkSub').textContent = err ? tr(String(err)) : tr('Click the keys, then press the shortcut you want. Esc cancels.');
+      $('hkSub').className = err ? 'sub err' : 'sub';
+    }
+    const resumeHotkey = () => invoke('hotkey_pause', { on: false }).then(() => hotkeyState(), hotkeyState);
     $('web').onchange = (e) => save({ web_search: e.target.value });
     $('lang').onchange = async (e) => { if (await save({ lang: e.target.value })) { location.hash = 'general'; location.reload(); } };
     $('max').onchange = (e) => save({ max_results: Number(e.target.value) });
@@ -499,7 +504,7 @@
       recording = false;
       $('hk').classList.remove('rec');
       showKeys(cfg.hotkey);
-      invoke('hotkey_pause', { on: false }).catch(() => {});
+      resumeHotkey();
     }
     $('hk').onclick = async () => {
       if (recording) return stopRecording();
@@ -522,9 +527,8 @@
       recording = false;
       $('hk').classList.remove('rec');
       showKeys(combo);
-      if (await save({ hotkey: combo }, tr('Seek now opens with {0}', combo.replace('Super', win ? 'Win' : 'Super')))) { $('hkSub').textContent = tr('Click the keys, then press the shortcut you want. Esc cancels.'); $('hkSub').className = 'sub'; }
-      else showKeys(cfg.hotkey);
-      invoke('hotkey_pause', { on: false }).catch(() => {});
+      if (!await save({ hotkey: combo }, tr('Seek now opens with {0}', combo.replace('Super', win ? 'Win' : 'Super')))) showKeys(cfg.hotkey);
+      resumeHotkey();
     }, true);
 
     // ---------- appearance ----------
@@ -746,9 +750,9 @@
       $('ver').textContent = tr('Version {0}', s.version);
       $('updTitle').textContent = 'Seek ' + s.version;
       showKeys(cfg.hotkey);
-      if (s.hotkeyError) { $('hkSub').textContent = tr(s.hotkeyError); $('hkSub').className = 'sub err'; }
       buildLook(); paintLook(cfg.look);
       SeekLang.dom(document.body); // before the user's own texts are on the page
+      if (s.hotkeyError) hotkeyState(s.hotkeyError);
       paintFlags();
       quicks = cfg.quicks.map((k) => ({ ...k })); renderQuicks();
       $('autostart').checked = s.autostart;

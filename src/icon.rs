@@ -1,9 +1,9 @@
 //! Real app/file icons and small picture previews for the UI, served over the `icon://` URI scheme.
 //! Icons are kept in RAM and saved to disk, so they are there at the first keystroke after a restart.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 /// PNG or SVG bytes, and their type.
@@ -12,6 +12,8 @@ pub type Icon = Option<(Arc<[u8]>, &'static str)>;
 static CACHE: Mutex<Option<HashMap<String, Icon>>> = Mutex::new(None);
 /// Picture previews and icons of single files add up: start over at this many.
 const MAX_CACHED: usize = 3000;
+/// The same for their bytes: a picture Linux can't shrink is kept whole.
+const MAX_BYTES: usize = 64 << 20;
 const PREVIEW: &str = "preview:";
 
 fn cached(key: &str) -> Option<Icon> {
@@ -21,15 +23,20 @@ fn cached(key: &str) -> Option<Icon> {
 fn keep(key: String, icon: &Icon) {
     let mut g = CACHE.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
-    if m.len() >= MAX_CACHED {
-        m.retain(|k, _| shared(k));
+    let size = |i: &Icon| i.as_ref().map_or(0, |i| i.0.len());
+    if m.len() >= MAX_CACHED || m.values().map(size).sum::<usize>() + size(icon) > MAX_BYTES {
+        let apps = APPS.read().unwrap();
+        m.retain(|k, _| shared(k, &apps));
     }
     m.insert(key, icon.clone());
 }
 
+/// The apps' targets. Other shortcuts are single files: Windows' Recent folder alone has thousands.
+static APPS: RwLock<Option<HashSet<String>>> = RwLock::new(None);
+
 /// Icons worth keeping for good: of apps, file types and folders, not of single files.
-fn shared(key: &str) -> bool {
-    key.starts_with("*.") || key.starts_with("shell:") || key == FOLDER || [".lnk", ".url", ".appref-ms", ".desktop"].iter().any(|e| key.ends_with(e))
+fn shared(key: &str, apps: &Option<HashSet<String>>) -> bool {
+    key.starts_with("*.") || key == FOLDER || apps.as_ref().is_some_and(|a| a.contains(key))
 }
 
 const FOLDER: &str = "folder";
@@ -67,7 +74,7 @@ static JOBS: (Mutex<Vec<Job>>, Condvar) = (Mutex::new(vec![]), Condvar::new());
 /// belong to results that may already be gone from the screen.
 pub fn request(target: String, preview: bool, answer: impl FnOnce(Icon) + Send + 'static) {
     // apps are known by path, no disk access needed: answer right away
-    if !preview && shared(&target) {
+    if !preview && shared(&target, &APPS.read().unwrap()) {
         if let Some(hit) = cached(&target) {
             return answer(hit);
         }
@@ -111,6 +118,7 @@ fn get(target: &str, preview: bool) -> Icon {
 pub fn prepare(file: PathBuf, apps: Vec<String>) {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap();
+    *APPS.write().unwrap() = Some(apps.iter().cloned().collect());
     // once a week all are fetched again, in case an app changed its icon
     let old = std::fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > Duration::from_secs(7 * 86400));
     let mut new = false;
@@ -133,7 +141,8 @@ const MAGIC: &[u8] = b"SEEKICON1";
 
 fn save(file: &Path) {
     let mut out = MAGIC.to_vec();
-    for (k, icon) in CACHE.lock().unwrap().iter().flatten().filter(|(k, _)| shared(k)) {
+    let apps = APPS.read().unwrap().clone();
+    for (k, icon) in CACHE.lock().unwrap().iter().flatten().filter(|(k, _)| shared(k, &apps)) {
         let Some((b, mime)) = icon else { continue };
         for part in [k.as_bytes(), mime.as_bytes(), b] {
             out.extend((part.len() as u32).to_le_bytes());
@@ -157,7 +166,9 @@ pub fn load_saved(file: &Path) {
     while let (Some(k), Some(mime), Some(png)) = (next(), next(), next()) {
         // SVGs are from before 0.3.12, which turns them into PNGs: they freeze the page
         if mime == b"image/png" {
-            keep(String::from_utf8_lossy(k).into_owned(), &Some((png.into(), "image/png")));
+            let k = String::from_utf8_lossy(k).into_owned();
+            APPS.write().unwrap().get_or_insert_default().insert(k.clone()); // until `prepare` has the real list
+            keep(k, &Some((png.into(), "image/png")));
         }
     }
 }
@@ -270,11 +281,15 @@ pub fn load(target: &str, preview: bool) -> Icon {
             "jpg" | "jpeg" => "image/jpeg",
             "gif" => "image/gif",
             "webp" => "image/webp",
-            _ => "image/png",
+            "png" | "bmp" | "ico" | "tif" | "tiff" | "avif" | "heic" => "image/png",
+            _ => return None, // not a picture
         };
         return Some((std::fs::read(target).ok()?.into(), mime));
     }
     // shortcut: only .desktop app icons, looked up in hicolor + pixmaps; file-type icons fall back to the UI glyphs
+    if !target.ends_with(".desktop") {
+        return None;
+    }
     let text = std::fs::read_to_string(target).ok()?;
     let name = text.lines().find_map(|l| l.strip_prefix("Icon="))?.trim().to_string();
     let read = |p: &Path| -> Icon {
@@ -316,12 +331,15 @@ mod tests {
         let f = std::env::temp_dir().join(format!("seek-icons-{}", std::process::id()));
         let png = |n: u8| Some((Arc::from([n; 5]), "image/png"));
         keep("*.seektest".into(), &png(1));
-        keep("C:\\one file.exe".into(), &png(2));
+        keep("C:\\Recent\\one file.lnk".into(), &png(2));
+        keep("C:\\app.lnk".into(), &png(3));
+        APPS.write().unwrap().get_or_insert_default().insert("C:\\app.lnk".into());
         save(&f);
-        CACHE.lock().unwrap().as_mut().unwrap().retain(|k, _| k != "*.seektest" && k != "C:\\one file.exe");
+        CACHE.lock().unwrap().as_mut().unwrap().retain(|k, _| !["*.seektest", "C:\\Recent\\one file.lnk", "C:\\app.lnk"].contains(&k.as_str()));
         load_saved(&f);
+        assert_eq!(cached("C:\\app.lnk"), Some(png(3)));
         assert_eq!(cached("*.seektest"), Some(png(1)));
-        assert_eq!(cached("C:\\one file.exe"), None, "single files aren't saved");
+        assert_eq!(cached("C:\\Recent\\one file.lnk"), None, "single files aren't saved");
         // a cut-off file loads what it can
         std::fs::write(&f, &std::fs::read(&f).unwrap()[..20]).unwrap();
         load_saved(&f);
