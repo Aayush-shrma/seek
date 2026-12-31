@@ -726,7 +726,8 @@ pub fn ocr_image(path: &str) -> String {
     // header only: skip icons and unknown formats before tesseract can decode a huge image
     let Some((_, w, h)) = Pixbuf::file_info(path) else { return String::new() };
     let (w, h) = (w as u32, h as u32);
-    if is_icon(w, h) {
+    if is_icon(w, h) || w as u64 * h as u64 > 200_000_000 {
+        // icons, and anything bigger than the largest phone photos (decompression bombs), are not decoded
         return String::new();
     }
     let to = ocr_size(w, h, 10_000);
@@ -873,6 +874,19 @@ mod tests {
         assert!(got.contains(typo.to_str().unwrap()), "the OR fallback still finds a misread word");
         drop((c, ct));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_deadline_and_big_output() {
+        let start = Instant::now();
+        let mut slow = std::process::Command::new("sleep");
+        slow.arg("30");
+        assert!(run_with_deadline(&mut slow, None, Duration::from_millis(300)).is_empty());
+        assert!(start.elapsed() < Duration::from_secs(5), "sleep 30 was killed at the deadline");
+        let mut chatty = std::process::Command::new("head");
+        chatty.args(["-c", "1000000", "/dev/zero"]);
+        assert_eq!(run_with_deadline(&mut chatty, None, Duration::from_secs(5)).len(), 1_000_000);
     }
 
     #[cfg(unix)]
