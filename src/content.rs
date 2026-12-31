@@ -10,7 +10,7 @@
 use notify::{EventKind, RecursiveMode, Watcher};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -92,7 +92,9 @@ fn terms_of(q: &str) -> Vec<String> {
 /// How well `body` matches the query, or None if too few terms are in it. Every term must be there for one or
 /// two terms; longer queries may miss one (OCR often misreads a word). The whole phrase and closeness score highest.
 fn rank(body: &str, terms: &[String]) -> Option<i64> {
-    let lb = body.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    // lowercase fully here (not just ASCII) so ÜBER matches über; offsets stay inside `lb`, never the original
+    let lb = body.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    let terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
     // words under 3 letters ("i", "to") are inside almost every text: they help the phrase, not the count
     let long: Vec<&String> = terms.iter().filter(|t| t.chars().count() >= 3).collect();
     let pos: Vec<usize> = long.iter().filter_map(|t| lb.find(t.as_str())).collect();
@@ -118,14 +120,35 @@ fn merge_words(acc: &mut String, text: &str) {
     }
 }
 
+/// Lowercases `s` and maps offsets both ways, so matches in the lowered text can be marked in the original even
+/// when lowercasing changes byte lengths.
+fn lower_map(s: &str) -> (String, Vec<usize>, Vec<usize>) {
+    let mut lower = String::with_capacity(s.len());
+    let mut orig_at = Vec::with_capacity(s.len() + 1); // lowered byte -> original char start
+    let mut lower_at = vec![0; s.len() + 1]; // original char start -> lowered byte
+    for (i, ch) in s.char_indices() {
+        lower_at[i] = lower.len();
+        for l in ch.to_lowercase() {
+            let mut buf = [0u8; 4];
+            let n = l.encode_utf8(&mut buf).len();
+            orig_at.extend(std::iter::repeat(i).take(n));
+            lower.push(l);
+        }
+    }
+    orig_at.push(s.len());
+    lower_at[s.len()] = lower.len();
+    (lower, orig_at, lower_at)
+}
+
 /// ~160 characters of `body` around the first match, with every term wrapped in «».
 pub fn snippet(body: &str, terms: &[String]) -> String {
     // a lone letter would light up all over the text; mark it only if the query has nothing longer
     let longest = terms.iter().map(|t| t.len()).max().unwrap_or(0);
-    let terms: Vec<String> = terms.iter().filter(|t| t.len() > 1 || longest <= 1).cloned().collect();
+    let terms: Vec<String> = terms.iter().filter(|t| t.len() > 1 || longest <= 1).map(|t| t.to_lowercase()).collect();
     let terms = &terms[..];
-    let lb = body.to_ascii_lowercase();
+    let (lb, orig_at, _) = lower_map(body);
     let first = terms.iter().filter_map(|t| lb.find(t.as_str())).min().unwrap_or(0);
+    let first = orig_at.get(first).copied().unwrap_or(0);
     let mut start = first.saturating_sub(50);
     while !body.is_char_boundary(start) {
         start -= 1;
@@ -134,18 +157,22 @@ pub fn snippet(body: &str, terms: &[String]) -> String {
     while !body.is_char_boundary(end) {
         end += 1;
     }
-    let (piece, lp) = (&body[start..end], &lb[start..end]);
+    let piece = &body[start..end];
+    let (lp, orig_of_lower, lower_at) = lower_map(piece);
     let mut out = String::new();
     if start > 0 {
         out.push('…');
     }
     let mut i = 0;
     while i < piece.len() {
-        if let Some(t) = terms.iter().filter(|t| !t.is_empty() && lp[i..].starts_with(t.as_str())).max_by_key(|t| t.len()) {
+        let li = lower_at[i];
+        if let Some(t) = terms.iter().filter(|t| !t.is_empty() && lp[li..].starts_with(t.as_str())).max_by_key(|t| t.len()) {
+            let last = orig_of_lower[li + t.len() - 1];
+            let end_i = last + piece[last..].chars().next().unwrap().len_utf8();
             out.push('«');
-            out.push_str(&piece[i..i + t.len()]);
+            out.push_str(&piece[i..end_i]);
             out.push('»');
-            i += t.len();
+            i = end_i;
         } else {
             let ch = piece[i..].chars().next().unwrap();
             out.push(ch);
@@ -261,10 +288,19 @@ impl Content {
             }
             rows(&format!("{sql} ORDER BY files.mtime DESC LIMIT {limit}"), args)
         } else {
-            // any term may match (OCR misreads words), then rank: whole phrase, most terms, terms close together
-            let any = long.iter().map(|t| format!("\"{}\"", t.replace('"', "\"\""))).collect::<Vec<_>>().join(" OR ");
-            args.push(any);
-            let cands = rows(&format!("{sql} AND docs MATCH ?{} ORDER BY files.mtime DESC LIMIT 2000", args.len()), args);
+            // all long terms first, so old exact matches aren't pushed out by 2000 newer common-word files;
+            // only when that finds fewer than asked for, add the any-term matches (OCR misreads words)
+            let query = |join: &str| {
+                let expr = long.iter().map(|t| format!("\"{}\"", t.replace('"', "\"\""))).collect::<Vec<_>>().join(join);
+                let mut a = args.clone();
+                a.push(expr);
+                rows(&format!("{sql} AND docs MATCH ?{} ORDER BY files.mtime DESC LIMIT 2000", a.len()), a)
+            };
+            let mut cands = query(" AND ");
+            if cands.len() < limit {
+                let mut seen = HashSet::new();
+                cands = query(" OR ").into_iter().chain(cands).filter(|r| seen.insert(r.0.clone())).collect();
+            }
             let mut ranked: Vec<(i64, usize, (String, String))> = cands.into_iter().enumerate().filter_map(|(i, r)| rank(&r.1, &terms).map(|s| (s, i, r))).collect();
             ranked.sort_by_key(|(s, i, _)| (-s, *i)); // ties: newest first (candidates come newest first)
             ranked.into_iter().take(limit).map(|(_, _, r)| r).collect()
@@ -547,25 +583,25 @@ pub fn pdf_text(path: &str) -> String {
     s
 }
 
-/// Runs `pdf_text` in a child process that is killed after 30 s.
-fn pdf_text_isolated(path: &str) -> String {
-    let Ok(exe) = std::env::current_exe() else { return String::new() };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["--pdf-text", path]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000 | 0x0000_4000); // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
-    }
-    let Ok(mut child) = cmd.spawn() else { return String::new() };
+/// Runs `cmd` and returns its stdout, killing it after `timeout`. stdin (if any) is written and stdout is read on
+/// threads, so a child that writes a lot can't deadlock on a full pipe.
+fn run_with_deadline(cmd: &mut std::process::Command, input: Option<Vec<u8>>, timeout: Duration) -> Vec<u8> {
+    use std::process::Stdio;
+    cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else { return Vec::new() };
+    let writer = input.and_then(|data| {
+        let mut stdin = child.stdin.take()?;
+        Some(std::thread::spawn(move || {
+            let _ = stdin.write_all(&data);
+        }))
+    });
     let mut out = child.stdout.take().unwrap();
-    // read on another thread: a big PDF fills the pipe before the child exits
     let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = out.read_to_string(&mut s);
+        let mut s = Vec::new();
+        let _ = out.read_to_end(&mut s);
         s
     });
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -577,7 +613,23 @@ fn pdf_text_isolated(path: &str) -> String {
             }
         }
     }
+    if let Some(w) = writer {
+        let _ = w.join();
+    }
     reader.join().unwrap_or_default()
+}
+
+/// Runs `pdf_text` in a child process that is killed after 30 s.
+fn pdf_text_isolated(path: &str) -> String {
+    let Ok(exe) = std::env::current_exe() else { return String::new() };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["--pdf-text", path]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000 | 0x0000_4000); // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+    }
+    String::from_utf8_lossy(&run_with_deadline(&mut cmd, None, Duration::from_secs(30))).into_owned()
 }
 
 /// Tiny images and square ones up to 256 px are icons, not screenshots; a small snip of text (wide, short) is kept.
@@ -670,34 +722,28 @@ pub fn ocr_image(path: &str) -> String {
 #[cfg(not(windows))]
 pub fn ocr_image(path: &str) -> String {
     use gdk_pixbuf::Pixbuf;
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut small = None;
-    if let Some((_, w, h)) = Pixbuf::file_info(path) {
-        let (w, h) = (w as u32, h as u32);
-        if is_icon(w, h) {
-            return String::new();
-        }
-        let to = ocr_size(w, h, 10_000);
-        if to != (w, h) {
-            // tesseract finds nothing in letters hundreds of pixels tall
-            small = Pixbuf::from_file_at_scale(path, to.0 as i32, to.1 as i32, true).ok().and_then(|p| p.save_to_bufferv("png", &[("compression", "1")]).ok());
-        }
+    use std::process::Command;
+    // header only: skip icons and unknown formats before tesseract can decode a huge image
+    let Some((_, w, h)) = Pixbuf::file_info(path) else { return String::new() };
+    let (w, h) = (w as u32, h as u32);
+    if is_icon(w, h) {
+        return String::new();
     }
-    let run = || -> std::io::Result<String> {
-        let mut child = Command::new("nice")
-            .args(["-n", "19", "tesseract", if small.is_some() { "stdin" } else { path }, "stdout"])
-            .env("OMP_THREAD_LIMIT", "1") // it would take 4 cores per image, and hardly get faster
-            .stdin(if small.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        if let (Some(mut to), Some(png)) = (child.stdin.take(), &small) {
-            let _ = to.write_all(png); // it reads all of it before it writes
-        }
-        Ok(String::from_utf8_lossy(&child.wait_with_output()?.stdout).into_owned())
+    let to = ocr_size(w, h, 10_000);
+    // tesseract finds nothing in letters hundreds of pixels tall; if a huge image can't be scaled, skip it
+    let small = if to != (w, h) {
+        let Some(png) = Pixbuf::from_file_at_scale(path, to.0 as i32, to.1 as i32, true).ok().and_then(|p| p.save_to_bufferv("png", &[("compression", "1")]).ok()) else {
+            return String::new();
+        };
+        Some(png)
+    } else {
+        None
     };
-    run().unwrap_or_default()
+    let mut cmd = Command::new("nice");
+    cmd.args(["-n", "19", "tesseract", if small.is_some() { "stdin" } else { path }, "stdout"])
+        .env("OMP_THREAD_LIMIT", "1"); // it would take 4 cores per image, and hardly get faster
+    let out = run_with_deadline(&mut cmd, small, Duration::from_secs(30));
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -750,6 +796,23 @@ mod tests {
     }
 
     #[test]
+    fn non_ascii_capitals() {
+        assert!(rank("ÜBER ALLES", &terms_of("über")).is_some());
+        assert!(rank("ПРИВЕТ МИР", &terms_of("привет")).is_some());
+        assert!(rank("ÜBER ALLES", &terms_of("ÜBER")).is_some());
+        assert_eq!(snippet("ÜBER ALLES", &terms_of("über")), "«ÜBER» ALLES");
+        assert_eq!(snippet("ПРИВЕТ МИР", &terms_of("привет")), "«ПРИВЕТ» МИР");
+        let db = std::env::temp_dir().join(format!("seek-test-nonascii-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db);
+        let me = std::env::current_exe().unwrap().to_string_lossy().to_string();
+        let ct = Content::new(db.clone(), vec![], true, true);
+        store(&open_db(&ct.db).unwrap(), Path::new(&me), "pdf", 1, "ÜBER ALLES ПРИВЕТ").unwrap();
+        assert_eq!(ct.search("über привет", "pdf", 10).len(), 1, "FTS and rank both find non-ASCII capitals");
+        drop(ct);
+        let _ = std::fs::remove_file(db);
+    }
+
+    #[test]
     fn snippet_marks_terms() {
         let t = terms_of("WHITE thi");
         assert_eq!(snippet("is that white thingy", &t), "is that «white» «thi»ngy");
@@ -782,6 +845,34 @@ mod tests {
         assert!(ct.search("bright", "pdf", 10)[0].snippet.contains("«bright»water"));
         drop(ct);
         let _ = std::fs::remove_file(db);
+    }
+
+    #[test]
+    fn old_document_behind_common_words() {
+        let dir = std::env::temp_dir().join(format!("seek-common-{}.db", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.pdf");
+        let typo = dir.join("typo.pdf");
+        std::fs::write(&old, "x").unwrap();
+        std::fs::write(&typo, "x").unwrap();
+        let ct = Content::new(dir.join("t.db"), vec![dir.clone()], false, true);
+        let c = open_db(&ct.db).unwrap();
+        store(&c, &old, "pdf", 1, "notes for the quarterly budget").unwrap();
+        store(&c, &typo, "pdf", 10_000_000, "notes for the quarterly budge").unwrap();
+        let t = c.unchecked_transaction().unwrap();
+        for i in 0..2001 {
+            let p = dir.join(format!("new-{i}.pdf"));
+            let p = p.to_str().unwrap();
+            t.execute("INSERT INTO files VALUES(?1, ?2, 'pdf')", params![p, 1_000 + i]).unwrap();
+            t.execute("INSERT INTO docs(path, kind, body) VALUES(?1, 'pdf', 'for the report')", [p]).unwrap();
+        }
+        t.commit().unwrap();
+        let got: HashSet<String> = ct.search("notes for the quarterly budget", "pdf", 10).into_iter().map(|h| h.path).collect();
+        assert!(got.contains(old.to_str().unwrap()), "all terms match even behind 2000 newer common-word files");
+        assert!(got.contains(typo.to_str().unwrap()), "the OR fallback still finds a misread word");
+        drop((c, ct));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]
