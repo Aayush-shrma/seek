@@ -28,24 +28,37 @@ $res = [Net.WebRequest]::Create($url).GetResponse()
 $total = [double]$res.ContentLength
 $in = $res.GetResponseStream()
 $out = [IO.File]::Create($setup)
-$buf = New-Object byte[] 65536
-$got = 0
-while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) {
-  $out.Write($buf, 0, $n)
-  $got += $n
-  $f = if ($total -gt 0) { $got / $total } else { 0 }
-  $w = [int](28 * $f)
-  Write-Host -NoNewline ("`r  {0} Downloading  {1}{2} {3,3}%  {4:N1} MB" -f $spin[[int]($got / 65536) % $spin.Count], ([string]$full * $w), ([string]$empty * (28 - $w)), [int](100 * $f), ($got / 1MB)) -ForegroundColor Cyan
+$err = $null
+try {
+  $buf = New-Object byte[] 65536
+  $got = 0
+  while (($n = $in.Read($buf, 0, $buf.Length)) -gt 0) {
+    $out.Write($buf, 0, $n)
+    $got += $n
+    $f = if ($total -gt 0) { $got / $total } else { 0 }
+    $w = [int](28 * $f)
+    Write-Host -NoNewline ("`r  {0} Downloading  {1}{2} {3,3}%  {4:N1} MB" -f $spin[[int]($got / 65536) % $spin.Count], ([string]$full * $w), ([string]$empty * (28 - $w)), [int](100 * $f), ($got / 1MB)) -ForegroundColor Cyan
+  }
+  if ($total -gt 0 -and $got -ne $total) { throw "Download incomplete: got $got of $total bytes" }
+} catch {
+  $err = $_
+} finally {
+  $out.Close(); $in.Close(); $res.Close()
 }
-$out.Close(); $in.Close(); $res.Close()
+if ($err) {
+  Remove-Item $setup -ErrorAction SilentlyContinue
+  throw $err
+}
 Write-Host ("`r  $ok Downloaded {0:N1} MB" -f ($got / 1MB)).PadRight(64) -ForegroundColor Green
 
 # close a running copy so its files can be replaced
 Get-Process seek -ErrorAction SilentlyContinue | Stop-Process -Force
 
 $p = Start-Process $setup -ArgumentList '/S' -PassThru   # per-user install, no admin prompt
+$null = $p.Handle   # ExitCode stays $null unless Handle is read while the process runs
 Step 'Installing' { $p.HasExited }
 Remove-Item $setup -ErrorAction SilentlyContinue
+if ($p.ExitCode -ne 0) { throw "Installer failed with exit code $($p.ExitCode)" }
 
 $exe = Join-Path $env:LOCALAPPDATA 'Seek\seek.exe'
 if (-not (Test-Path $exe)) { throw "Install finished but $exe is missing (installer exit code $($p.ExitCode))" }
