@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Seek",
-  "version": "0.3.11",
   "identifier": "dev.seek.launcher",
   "build": {
     "frontendDist": "ui"

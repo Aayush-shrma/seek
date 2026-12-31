@@ -1,28 +1,69 @@
-# Push a tag like v0.1.1 to build Seek-setup.exe and attach it to a GitHub release.
+# Push a tag like v0.3.12 to build Seek-setup.exe and attach it to a GitHub release.
+# The release starts as a pre-release. Download Seek-setup.exe, virus-scan it and
+# try it; sign it with `.\sign-release.ps1 X.Y.Z path\to\Seek-setup.exe`; only then
+# run `gh release edit vX.Y.Z --prerelease=false --latest`.
 name: Release
 on:
   push:
     tags: ['v*']
-permissions:
-  contents: write
 jobs:
-  windows:
+  build:
     runs-on: windows-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: npx --yes @tauri-apps/cli@2 build --bundles nsis
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Check tag matches Cargo.toml
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ($env:TAG -ne "v$version") { throw "Tag $env:TAG does not match Cargo.toml version $version" }
+      - run: npx --yes @tauri-apps/cli@2.13.1 build --bundles nsis
+      - name: Pick installer
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $setups = @(Get-ChildItem target/release/bundle/nsis/*-setup.exe | Where-Object { $_.Name -like "*$version*" })
+          if ($setups.Count -ne 1) { throw "Expected one *-setup.exe containing $version, found $($setups.Count)" }
+          # fixed name, so releases/latest/download/Seek-setup.exe always points at the newest one
+          Copy-Item $setups[0].FullName Seek-setup.exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: installer
+          path: Seek-setup.exe
+  release:
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: installer
       - name: Attach installer to the release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          $setup = Get-ChildItem target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
-          # fixed name, so releases/latest/download/Seek-setup.exe always points at the newest one
-          Copy-Item $setup.FullName Seek-setup.exe
-          gh release view $env:TAG *> $null
-          # a pre-release: Seek only offers it once it is marked latest, after a virus scan (see AGENTS.md)
-          if ($LASTEXITCODE -ne 0) { gh release create $env:TAG --title "Seek $env:TAG" --generate-notes --prerelease }
+          # no checkout here, so GH_REPO tells gh which repo to use
+          $json = gh release view $env:TAG --json 'isPrerelease,isDraft' 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            $info = $json | ConvertFrom-Json
+            if (-not $info.isDraft -and -not $info.isPrerelease) {
+              throw "Release $env:TAG is already published; bump the version and push a new tag"
+            }
+          } else {
+            # a pre-release: Seek only offers it once it is marked latest, after a virus scan and signing
+            gh release create $env:TAG --title "Seek $env:TAG" --generate-notes --prerelease
+            if ($LASTEXITCODE -ne 0) { throw "Could not create release $env:TAG" }
+          }
           gh release upload $env:TAG Seek-setup.exe --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Could not upload Seek-setup.exe to $env:TAG" }
