@@ -433,7 +433,7 @@ function scrollToSel() {
 // what Enter and Ctrl+K do right now, or what went wrong
 function renderFoot() {
   const bad = !busy && tr(error || info.hotkeyError || '');
-  const sure = armed && talk && armed === talk.item ? tr('Press Enter again to give it to {0}', talk.item.data.desk.who.name) : '';
+  const sure = armed && talk && armed === talk.item ? tr('Press Enter again to give it to {0}', talk.item.data?.desk?.who?.name) : '';
   const msg = bad || busy || sure || (prompt ? tr('Password for {0}', prompt.title) : '');
   statusEl.className = bad ? 'err' : '';
   statusEl.textContent = msg || (menu ? menu.group ? '' : tr('Actions for {0}', menu.item.title) : '');

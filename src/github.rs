@@ -115,10 +115,11 @@ fn has(i: &Item, words: &[String]) -> bool {
 
 pub fn items(q: &str, max: usize) -> Vec<Item> {
     let (first, rest) = q.split_once(' ').unwrap_or((q, ""));
-    let name = first.trim_start_matches("https://").trim_start_matches("www.").trim_start_matches("github.com/").trim_matches('/');
+    let bare = first.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
+    let name = bare.trim_start_matches("github.com/").trim_matches('/');
     let words = |s: &str| s.to_lowercase().split_whitespace().map(str::to_string).collect::<Vec<_>>();
     let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
-    let link = format!("https://{}", first.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www."));
+    let link = format!("https://{bare}");
     if let Some((repo, n)) = place(&link) {
         let (pr, url) = (link.contains("/pull/"), link.split(['?', '#']).next().unwrap_or_default().split('/').take(7).collect::<Vec<_>>().join("/"));
         return vec![Item { data: json!({ "state": "open", "pr": pr }), ..item("issue", format!("{repo} #{n}"), t("Read it here"), url, 0) }];
@@ -200,15 +201,20 @@ fn read(url: &str) -> Result<(String, Value, Vec<(String, String, String)>), Str
     let v = v?;
     let one = |v: &Value| (v["user"]["login"].as_str().unwrap_or("ghost").to_string(), ago(&v["created_at"]), clean(v["body"].as_str().unwrap_or_default()));
     let mut said = vec![one(&v)];
-    said.extend(c?.as_array().into_iter().flatten().map(one));
+    // what can't be loaded is a note, the rest is still worth reading
+    let add = |said: &mut Vec<_>, got: Result<Value, String>| match got {
+        Ok(v) => said.extend(v.as_array().into_iter().flatten().map(one)),
+        Err(e) => said.push(("…".into(), String::new(), f("Some comments couldn't be loaded: {0}", &[&e]))),
+    };
+    add(&mut said, c);
     // a long thread: the latest matter most, and GitHub starts with the oldest
     let last = v["comments"].as_u64().unwrap_or(0).div_ceil(100);
     if last > 1 {
-        let end = api(&format!("repos/{repo}/issues/{n}/comments?per_page=100&page={last}"))?;
+        let end = api(&format!("repos/{repo}/issues/{n}/comments?per_page=100&page={last}"));
         if last > 2 {
             said.push(("…".into(), String::new(), f("{0} comments in between are only on GitHub", &[&((last - 2) * 100).to_string()])));
         }
-        said.extend(end.as_array().into_iter().flatten().map(one));
+        add(&mut said, end);
     }
     Ok((repo, v, said))
 }
@@ -243,7 +249,7 @@ pub fn page(url: &str) -> Result<Value, String> {
 fn digest(said: &[(String, String, String)]) -> String {
     let (mut room, mut out) = (40_000, vec![]);
     for i in (0..said.len().min(1)).chain((1..said.len()).rev()) {
-        let s = format!("{} wrote:\n{}\n\n", said[i].0, said[i].2.chars().take(8000).collect::<String>());
+        let s = format!("{}\n{}\n\n", if said[i].0 == "…" { "(Seek:)".into() } else { format!("{} wrote:", said[i].0) }, said[i].2.chars().take(8000).collect::<String>());
         if s.len() > room { break }
         room -= s.len();
         out.push((i, s));
@@ -292,11 +298,20 @@ mod tests {
     }
 
     #[test]
+    fn pasted_links() {
+        for s in ["a/b", "https://github.com/a/b", "http://github.com/a/b/", "www.github.com/a/b", "github.com/a/b"] {
+            assert_eq!(items(s, 5)[0].path, "/github a/b ", "{s}");
+        }
+        assert_eq!(items("http://github.com/a/b/pull/3/files", 5)[0].path, "https://github.com/a/b/pull/3");
+    }
+
+    #[test]
     fn long_threads() {
         let said: Vec<_> = (0..20).map(|i| (format!("u{i}"), String::new(), "x".repeat(7900))).collect();
         let d = digest(&said);
         assert!(d.len() <= 40_000 && d.starts_with("u0 wrote") && !d.contains("u1 wrote") && d.find("u18 wrote") < d.find("u19 wrote") && d.contains("u19 wrote"));
         assert_eq!(digest(&[]), "");
+        assert!(!digest(&[("a".into(), String::new(), "x".into()), ("…".into(), String::new(), "3 left out".into())]).contains("… wrote"));
     }
 
     #[test]

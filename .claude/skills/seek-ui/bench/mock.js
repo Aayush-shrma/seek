@@ -21,7 +21,7 @@ window.R=q=>{const t=q.trim();
  if(t==='/github')return issues;
  if(t==='/convert')return CASE==='convrun'?[row('source',pdf,'report.pdf','C:\\Users\\me\\Downloads',{group:'Converting',data:conv(pdf,'docx','run',0)}),row('source','C:\\b.pdf','notes.pdf','C:\\Users\\me\\Downloads',{group:'Newest files',data:conv('C:\\b.pdf','')})]:['report.pdf','photo.heic','song.wav','table.xlsx'].map(n=>row('source','C:\\Users\\me\\Downloads\\'+n,n,'C:\\Users\\me\\Downloads',{group:'Newest files',data:conv('C:\\Users\\me\\Downloads\\'+n,'')}));
  if(t.startsWith('/convert C:')){ const o=targets.map(([to,l,s])=>row('convert',to+'|'+pdf,l,s,{group:'Convert to',data:conv(pdf,to)}));
-  if(CASE==='convone')return [row('stop',pdf,'Stop','You can close Seek: it tells you when it\'s ready',{data:conv(pdf,'docx','run')})];
+  if(CASE==='convone')return [row('stop',pdf,'Stop','You can close the bar: Seek tells you when it\'s ready',{data:conv(pdf,'docx','run')})];
   if(CASE==='convfail')return [row('convert','docx|'+pdf,'Try Word again','It took too long',{group:"It couldn't be converted",data:conv(pdf,'docx','fail')}),...o.slice(1)];
   if(CASE==='convdone')return [row('file','C:\\Users\\me\\Downloads\\report.docx','report.docx','C:\\Users\\me\\Downloads',{group:'Ready',data:conv(pdf,'docx','done')}),...o]; return o;}
  return [];};

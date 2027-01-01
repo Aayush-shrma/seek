@@ -579,7 +579,7 @@ fn scanned(src: &Path, dir: &Path) -> R<String> {
     all.sort();
     Ok(all.iter().enumerate().take_while(|_| !stopped()).map(|(i, p)| {
         let text = crate::content::ocr_image(&p.to_string_lossy());
-        progress(0.4 + 0.6 * (i + 1) as f64 / all.len() as f64);
+        progress(0.4 + 0.55 * (i + 1) as f64 / all.len() as f64);
         text
     }).collect::<Vec<_>>().join("\n\n"))
 }

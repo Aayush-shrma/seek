@@ -641,6 +641,8 @@
   "Press Enter again to give it to {0}": "Pulsa Intro otra vez para dárselo a {0}",
   "Choose a folder": "Elige una carpeta",
   "Copied": "Copiado",
+  "Office couldn't convert it. The file may be damaged, or protected with a password": "Office no pudo convertirlo. Puede que el archivo esté dañado o protegido con contraseña",
+  "Some comments couldn't be loaded: {0}": "No se pudieron cargar algunos comentarios: {0}",
   "Opened": "Abierto",
   "Copy the answer": "Copiar la respuesta",
   "Enter sends it, Shift+Enter starts a new line": "Intro lo envía, Mayús+Intro empieza otra línea",

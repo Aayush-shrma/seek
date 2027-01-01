@@ -104,11 +104,13 @@ pub fn libre(src: &Path, to: &str, out: &Path, dir: &Path) -> R<()> {
 /// Word asks "Word will now convert your PDF" in a window nobody sees, even with DisplayAlerts off, and waits forever.
 /// Only this setting of the user's stops it; dropping this puts it back as it was.
 #[cfg(windows)]
-struct NoPdfQuestion(Option<(winreg::RegKey, Option<u32>)>);
+struct NoPdfQuestion(Option<(winreg::RegKey, Option<winreg::RegValue<'static>>)>);
 
 #[cfg(windows)]
 impl NoPdfQuestion {
     const NAME: &str = "DisableConvertPdfWarning";
+    /// What it was, for the next time if this process is killed before it puts it back. 0 is the same as not there.
+    const WAS: &str = "SeekDisableConvertPdfWarning";
 
     fn new() -> Self {
         use winreg::{enums::*, RegKey};
@@ -117,7 +119,11 @@ impl NoPdfQuestion {
             let now: String = RegKey::predef(HKEY_CLASSES_ROOT).open_subkey(r"Word.Application\CurVer")?.get_value("")?;
             let version = now.rsplit('.').next().unwrap_or("16");
             let key = RegKey::predef(HKEY_CURRENT_USER).create_subkey(format!(r"Software\Microsoft\Office\{version}.0\Word\Options"))?.0;
-            let was = key.get_value(Self::NAME).ok();
+            let was = key.get_raw_value(Self::WAS).or_else(|_| key.get_raw_value(Self::NAME)).ok();
+            match &was {
+                Some(v) => key.set_raw_value(Self::WAS, v)?,
+                None => key.set_value(Self::WAS, &0u32)?,
+            }
             key.set_value(Self::NAME, &1u32)?;
             Ok((key, was))
         };
@@ -130,9 +136,10 @@ impl Drop for NoPdfQuestion {
     fn drop(&mut self) {
         if let Some((key, was)) = &self.0 {
             let _ = match was {
-                Some(v) => key.set_value(Self::NAME, v),
+                Some(v) => key.set_raw_value(Self::NAME, v),
                 None => key.delete_value(Self::NAME),
             };
+            let _ = key.delete_value(Self::WAS);
         }
     }
 }
@@ -184,7 +191,7 @@ mod com {
                 let (mut out, mut why) = (VARIANT::default(), EXCEPINFO::default());
                 self.0.Invoke(id, &GUID::zeroed(), 0x409, how, &p, Some(&mut out), Some(&mut why), None).map_err(|e| {
                     let said = String::from_utf16_lossy(&why.bstrDescription);
-                    if said.is_empty() { if e.code() == DISP_E_EXCEPTION { Error::new(E_FAIL, "The file is damaged, or protected with a password") } else { e } } else { Error::new(E_FAIL, said.as_str()) }
+                    if said.is_empty() { if e.code() == DISP_E_EXCEPTION { Error::new(E_FAIL, "Office couldn't convert it. The file may be damaged, or protected with a password") } else { e } } else { Error::new(E_FAIL, said.as_str()) }
                 })?;
                 Ok(out)
             }
