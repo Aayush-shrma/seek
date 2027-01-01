@@ -34,11 +34,16 @@ fn system() -> String {
     ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|v| std::env::var(v).ok().filter(|v| !v.is_empty())).unwrap_or_default()
 }
 
+/// The language in use, like "es".
+pub fn code() -> &'static str {
+    NOW.load(Relaxed).checked_sub(1).map_or("en", |i| LANGS[i].0)
+}
+
 /// What the pages need: the language in use and its texts.
 pub fn page() -> serde_json::Value {
     let i = NOW.load(Relaxed);
     let names: Vec<_> = LANGS.iter().map(|l| (l.0, l.1)).collect();
-    serde_json::json!({ "code": if i == 0 { "en" } else { LANGS[i - 1].0 }, "dict": if i == 0 { None } else { Some(&DICTS[i - 1]) }, "langs": names })
+    serde_json::json!({ "code": code(), "dict": if i == 0 { None } else { Some(&DICTS[i - 1]) }, "langs": names })
 }
 
 pub fn t(s: &str) -> &str {

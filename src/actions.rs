@@ -120,6 +120,18 @@ pub fn open_with(target: &str) -> R {
     }
 }
 
+/// Open the page a file was downloaded from: browsers note it next to the file.
+pub fn origin(target: &str) -> R {
+    let zone = std::fs::read(format!("{target}:Zone.Identifier")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    open(&came_from(&zone).ok_or("Windows didn't note where this file came from")?)
+}
+
+/// The page with the link if it's known, else the address of the file itself. Anyone can write this note: only websites.
+fn came_from(zone: &str) -> Option<String> {
+    let get = |k: &str| zone.lines().find_map(|l| l.trim().strip_prefix(k)).filter(|u| u.starts_with("https://") || u.starts_with("http://"));
+    get("ReferrerUrl=").or_else(|| get("HostUrl=")).map(str::to_string)
+}
+
 /// Must run on a thread with a message loop (the UI thread), or the dialog closes at once.
 pub fn properties(target: &str) -> R {
     #[cfg(windows)]
@@ -403,6 +415,14 @@ mod tests {
             assert!(super::vital(p), "{p:?}");
         }
         assert!(!super::vital(&home.join("Downloads")) && !super::vital(&d));
+    }
+
+    #[test]
+    fn where_downloads_come_from() {
+        let from = |s: &str| super::came_from(s);
+        assert_eq!(from("[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://a.com/page\r\nHostUrl=https://cdn.b.com/x.zip\r\n").unwrap(), "https://a.com/page");
+        assert_eq!(from("ZoneId=3\nHostUrl=https://b.com/x.zip").unwrap(), "https://b.com/x.zip");
+        assert_eq!((from("ZoneId=3\nHostUrl=about:internet"), from("HostUrl=file:///C:/Windows/System32/calc.exe"), from("")), (None, None, None));
     }
 
     #[test]

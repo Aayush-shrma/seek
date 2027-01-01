@@ -8,6 +8,8 @@
     "core:default",
     "allow-search",
     "allow-act",
+    "allow-page",
+    "allow-ask",
     "allow-uninstall-name",
     "allow-drag",
     "allow-dropped",

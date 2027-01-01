@@ -4,6 +4,7 @@
 //! an entry is just the position of its name, and only folders have a table.
 
 use memchr::{memchr, memmem, memrchr};
+use crate::lost::Event;
 use notify::{event::ModifyKind, event::RenameMode, EventKind, RecursiveMode, Watcher};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -47,7 +48,11 @@ pub struct Index {
 
 /// Below this many bytes of names, starting threads costs more than it saves.
 const PARALLEL_FROM: usize = 2 << 20;
-const THREADS: usize = 4;
+/// Half the cores, so the rest of the PC doesn't notice.
+fn threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| (std::thread::available_parallelism().map_or(4, |n| n.get()) / 2).clamp(4, 8))
+}
 
 /// Penalty a child pays for living under `parent_lname` (which itself pays `parent_pen`).
 fn child_pen(parent_pen: i32, parent_lname: &[u8]) -> i32 {
@@ -148,7 +153,7 @@ impl Index {
         if n == 0 || q.terms.is_empty() {
             return vec![];
         }
-        let parts = if n < PARALLEL_FROM { 1 } else { THREADS };
+        let parts = if n < PARALLEL_FROM { 1 } else { threads() };
         // cut between names: each part starts at a separator
         let mut cuts: Vec<usize> = (0..parts).map(|i| self.end(n / parts * i)).collect();
         cuts.push(n);
@@ -166,6 +171,7 @@ impl Index {
     /// The best `limit` hits among the names in `lower[at..to]`, in any order.
     fn find_in(&self, mut at: usize, to: usize, q: &Query, limit: usize) -> Vec<(u32, i32)> {
         let mut hits = vec![];
+        let mut floor = i32::MIN; // what's no better can't make the list any more
         let mut f = 0; // the first folder after the current entry; hits come in order, so it only moves forward
         while let Some(p) = q.terms[q.main].find(&self.lower[at..to]) {
             let pos = at + p;
@@ -181,10 +187,11 @@ impl Index {
             let dir = self.folder[f - 1] as usize == start;
             let inside = if dir { self.parent[f - 1] } else { f as u32 - 1 };
             let pen = if inside == NONE { 0 } else { self.pen[inside as usize] as i32 };
-            if let Some(s) = q.score(&self.lower[start..end], Some(pos - start), pen, dir) {
+            if let Some(s) = q.score(&self.lower[start..end], Some(pos - start), pen, dir).filter(|s| *s > floor) {
                 hits.push((start as u32, s));
                 if hits.len() >= limit + 4096 {
                     top(&mut hits, limit); // a single letter matches most files: keep the list short
+                    floor = hits.iter().map(|h| h.1).min().unwrap_or(floor);
                 }
             }
         }
@@ -429,8 +436,29 @@ fn skipped(mounts: &str) -> HashSet<PathBuf> {
     out
 }
 
+/// Is a program's folder (AppData, node_modules, .git…) on the way to `dir`? On Windows "share" and "lib" are people's own.
+pub fn noisy(dir: &Path) -> bool {
+    dir.components().any(|c| { let n = c.as_os_str().as_encoded_bytes().to_ascii_lowercase(); n.starts_with(b".") || (NOISE.contains(&&n[..]) && !(cfg!(windows) && matches!(&n[..], b"share" | b"lib"))) })
+}
+
+/// `skipped` for this PC.
+pub fn not_local() -> HashSet<PathBuf> {
+    if cfg!(windows) { HashSet::new() } else { skipped(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()) }
+}
+
+/// Is `p` one of these folders, or in one? Without a look at the disk; capitals don't matter on Windows.
+pub fn inside(p: &Path, dirs: &[PathBuf]) -> bool {
+    let p = p.as_os_str().as_encoded_bytes();
+    dirs.iter().any(|d| {
+        let d = d.as_os_str().as_encoded_bytes();
+        let d = d.strip_suffix(std::path::MAIN_SEPARATOR_STR.as_bytes()).unwrap_or(d);
+        let same = p.get(..d.len()).is_some_and(|start| if cfg!(windows) { start.eq_ignore_ascii_case(d) } else { start == d });
+        same && p.get(d.len()).is_none_or(|&b| std::path::is_separator(b as char))
+    })
+}
+
 /// `like`: the previous index, to size the arrays up front instead of doubling past the final size.
-pub fn build(roots: &[PathBuf], progress: &AtomicUsize, like: Option<&Index>) -> Index {
+pub fn build(roots: &[PathBuf], progress: &AtomicUsize, like: Option<&Index>, excluded: &[PathBuf]) -> Index {
     let mut ix = Index::default();
     if let Some(o) = like {
         let (n, b) = (o.folder.len() + o.folder.len() / 32, o.lower.len() + o.lower.len() / 32);
@@ -440,9 +468,8 @@ pub fn build(roots: &[PathBuf], progress: &AtomicUsize, like: Option<&Index>) ->
         ix.parent.to_mut().reserve_exact(n);
         ix.pen.to_mut().reserve_exact(n);
     }
-    let skip = if cfg!(windows) { HashSet::new() } else { skipped(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()) };
-    let skip = Arc::new(skip);
-    for root in roots {
+    let skip = Arc::new((not_local(), excluded.to_vec()));
+    for root in roots.iter().filter(|r| !inside(r, excluded)) {
         // A root that is not UTF-8 cannot be stored without corrupting its path: skip the whole root.
         let Some(root_name) = root.to_str() else { continue };
         let skip = skip.clone();
@@ -453,7 +480,10 @@ pub fn build(roots: &[PathBuf], progress: &AtomicUsize, like: Option<&Index>) ->
             .skip_hidden(false)
             .follow_links(false)
             .process_read_dir(move |_, _, _, children| {
-                children.retain(|c| c.as_ref().is_ok_and(|e| skip.is_empty() || !e.file_type.is_dir() || !skip.contains(&e.path())));
+                let (places, excluded) = &*skip;
+                if !places.is_empty() || !excluded.is_empty() {
+                    children.retain(|c| c.as_ref().is_ok_and(|e| !e.file_type.is_dir() || { let p = e.path(); !places.contains(&p) && !inside(&p, excluded) }));
+                }
                 // files first: the index needs them right after their folder, before any subfolder
                 children.sort_by_key(|c| c.as_ref().is_ok_and(|e| e.file_type.is_dir()));
             });
@@ -566,6 +596,12 @@ pub struct Files {
     stale: AtomicBool,
     /// Something isn't being watched.
     unwatched: AtomicBool,
+    /// Folders the user doesn't want to find anything from.
+    excluded: RwLock<Vec<PathBuf>>,
+    /// Hears what comes and goes, for `/lost`.
+    pub journal: Mutex<Option<Sender<Event>>>,
+    /// `excluded` changed during a scan: do another one after it.
+    again: AtomicBool,
 }
 
 pub struct FileHit {
@@ -575,13 +611,14 @@ pub struct FileHit {
 }
 
 impl Files {
-    pub fn new(cache: PathBuf, on: bool) -> Arc<Files> {
+    pub fn new(cache: PathBuf, on: bool, excluded: Vec<PathBuf>) -> Arc<Files> {
         let ix = if on { Index::load(&cache).unwrap_or_default() } else { Index::default() };
         Arc::new(Files {
             ix: RwLock::new(Arc::new(ix)),
             on: AtomicBool::new(on),
             cache,
             roots: default_roots(),
+            excluded: RwLock::new(excluded),
             ..Default::default()
         })
     }
@@ -602,6 +639,13 @@ impl Files {
         }
     }
 
+    /// Results from these folders are gone at once; what's no longer excluded shows up after the rescan.
+    pub fn exclude(self: &Arc<Self>, dirs: Vec<PathBuf>) {
+        *self.excluded.write().unwrap() = dirs;
+        self.again.store(true, Relaxed);
+        self.rebuild();
+    }
+
     pub fn rebuild(self: &Arc<Self>) {
         if !self.on.load(Relaxed) || self.building.swap(true, Relaxed) {
             return;
@@ -611,7 +655,9 @@ impl Files {
             let started = Instant::now();
             me.progress.store(0, Relaxed);
             let old = me.ix.read().unwrap().clone();
-            let mut ix = build(&me.roots, &me.progress, Some(&old));
+            me.again.store(false, Relaxed);
+            let excluded = me.excluded.read().unwrap().clone();
+            let mut ix = build(&me.roots, &me.progress, Some(&old), &excluded);
             drop(old);
             if ix.save(&me.cache).is_ok() {
                 ix = Index::map(&me.cache).unwrap_or(ix); // the copy in RAM has done its job
@@ -629,6 +675,9 @@ impl Files {
             me.building.store(false, Relaxed);
             #[cfg(not(windows))]
             crate::trim_memory(); // what the scan used
+            if me.again.load(Relaxed) {
+                me.rebuild();
+            }
         });
     }
 
@@ -676,9 +725,26 @@ impl Files {
                 return;
             }
         };
+        let excluded = self.excluded.read().unwrap();
+        if let Some(j) = &*self.journal.lock().unwrap() {
+            let kind: &[fn(PathBuf) -> Event] = match ev.kind {
+                EventKind::Create(_) => &[Event::New],
+                EventKind::Remove(_) => &[Event::Gone],
+                EventKind::Modify(ModifyKind::Name(RenameMode::From)) => &[Event::From],
+                EventKind::Modify(ModifyKind::Name(RenameMode::To)) => &[Event::To],
+                EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => &[Event::From, Event::To],
+                _ => &[],
+            };
+            for (p, kind) in ev.paths.iter().zip(kind).filter(|(p, _)| p.parent().is_some_and(|d| !noisy(d)) && !inside(p, &excluded)) {
+                let _ = j.send(kind(p.clone()));
+            }
+        }
         let mut d = self.delta.lock().unwrap();
         let now = Instant::now();
         let add = |d: &mut Delta, p: &PathBuf| {
+            if inside(p, &excluded) {
+                return;
+            }
             d.add(p, now);
             let _ = fresh.send(p.clone());
         };
@@ -695,6 +761,7 @@ impl Files {
         // every search scans the changes, so fold them into a fresh index before the list gets long
         let full = d.added.len() + d.removed.len() > MAX_DELTA;
         drop(d);
+        drop(excluded);
         if full {
             self.rebuild();
         }
@@ -760,6 +827,7 @@ impl Files {
         }
         let q = Query::new(&terms);
         let ix = self.ix.read().unwrap().clone();
+        let excluded = self.excluded.read().unwrap().clone();
         // over-fetch so deleted files can be dropped without leaving the list short
         let mut want = limit + self.delta.lock().unwrap().removed.len().min(50);
         let mut out: Vec<FileHit> = loop {
@@ -767,8 +835,11 @@ impl Files {
             let all = hits.len() < want;
             let d = self.delta.lock().unwrap();
             hits.retain(|h| !d.hides(&h.path, None));
+            let before = hits.len();
+            hits.retain(|h| !inside(&h.path, &excluded));
+            let left_out = hits.len() < before; // only until the rescan without that folder is done
             // a removed folder can hold more matches than that; look further, but not forever
-            if all || hits.len() >= limit || want > 5000 {
+            if all || hits.len() >= limit || (want > 5000 && !left_out) {
                 break hits;
             }
             want *= 8;
@@ -788,7 +859,7 @@ impl Files {
                 }
                 ln.clear();
                 ln.extend(name.iter().map(u8::to_ascii_lowercase));
-                found.extend(q.score(&ln, None, *pen, false).map(|s| (p, s)));
+                found.extend(q.score(&ln, None, *pen, false).filter(|_| !inside(p, &excluded)).map(|s| (p, s)));
             }
             // a short query matches thousands of changes: only the ones that can make the list are copied and looked up on disk
             let best = |(p, s): &(&PathBuf, i32)| (-s, p.as_os_str().len());
@@ -929,7 +1000,7 @@ mod tests {
         std::fs::create_dir_all(bad_dir.join("nested")).unwrap();
         std::fs::write(bad_dir.join("hidden.txt"), "x").unwrap();
         std::fs::write(bad_dir.join("nested").join("deep.txt"), "x").unwrap();
-        let ix = build(std::slice::from_ref(&dir), &AtomicUsize::new(0), None);
+        let ix = build(std::slice::from_ref(&dir), &AtomicUsize::new(0), None, &[]);
         let find = |q: &str| ix.find(&Query::new(&lower_terms(q)), 20);
         assert_eq!(find("keep").len(), 1);
         assert_eq!(find("note").len(), 1);
@@ -1050,6 +1121,24 @@ fn folders_come_and_go() {
     std::fs::remove_dir_all(root.join("Proj")).unwrap();
     wait("deleted", &|| n("note") == 1);
 
+    // a folder the user excludes: gone at once, nothing new from it, and back when it's no longer excluded
+    std::fs::create_dir(root.join("keep").join("Private")).unwrap();
+    std::fs::create_dir(root.join("keep").join("Private too")).unwrap();
+    write(root.join("keep").join("Private").join("secret.txt"));
+    write(root.join("keep").join("Private too").join("secret2.txt"));
+    wait("both found", &|| n("secret") == 2);
+    f.exclude(vec![PathBuf::from(root.join("keep").join("private").to_string_lossy().to_uppercase())]);
+    assert_eq!(n("secret"), 1, "at once, and not the folder whose name only starts the same");
+    write(root.join("keep").join("Private").join("secret3.txt"));
+    wait("rescanned", &|| !f.building.load(Relaxed));
+    assert_eq!((n("secret"), f.ix.read().unwrap().find(&Query::new(&lower_terms("secret")), 10).len()), (1, 1), "not in the index either");
+    f.exclude(vec![]);
+    f.exclude(vec![]); // while the first one's scan runs
+    wait("back again", &|| n("secret") == 3 && !f.building.load(Relaxed) && !f.again.load(Relaxed));
+    std::fs::remove_dir_all(root.join("keep").join("Private")).unwrap();
+    std::fs::remove_dir_all(root.join("keep").join("Private too")).unwrap();
+    wait("cleaned up", &|| n("secret") == 0);
+
     // Windows lost some changes: only a rescan can find them
     f.watchers.lock().unwrap().clear();
     write(root.join("keep").join("unseen note.txt"));
@@ -1077,7 +1166,7 @@ fn bench_rebuild() {
     let t = Instant::now();
     let old = Index::load(&dirs::config_dir().unwrap().join("dev.seek.launcher/files.idx")).ok();
     let base = mem();
-    let ix = build(&default_roots(), &AtomicUsize::new(0), old.as_ref());
+    let ix = build(&default_roots(), &AtomicUsize::new(0), old.as_ref(), &[]);
     println!("old index loaded: {base:?}");
     println!("{} entries in {:?}; private now/peak MB: {:?}", ix.len(), t.elapsed(), mem());
 }

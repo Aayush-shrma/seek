@@ -1,4 +1,4 @@
-//! Text *inside* images (OCR) and PDFs, kept in a SQLite FTS5 index.
+//! Text *inside* images (OCR), PDFs and documents (see `docs.rs`), kept in a SQLite FTS5 index.
 //!
 //! Search design follows gyotaku (github.com/xevrion/gyotaku, GPL-3.0; ideas only, no code copied):
 //! a trigram FTS5 index so any part of a word matches, a LIKE fallback for terms under 3 letters,
@@ -7,6 +7,7 @@
 //! Images: Windows' built-in OCR engine, or `tesseract` on Linux. PDFs: pdf-extract, run in a child
 //! process with a timeout so one malformed PDF can't hang or crash the indexer.
 
+use crate::files::inside;
 use notify::{EventKind, RecursiveMode, Watcher};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
@@ -25,12 +26,15 @@ pub struct Content {
     db: PathBuf,
     search_conn: Mutex<Option<Connection>>,
     roots: RwLock<Vec<PathBuf>>,
+    /// Folders inside those that aren't read.
+    excluded: RwLock<Vec<PathBuf>>,
     /// Folders that weren't there at the last pass.
     offline: RwLock<Vec<PathBuf>>,
     /// The English text and what fills its {0}, {1}…: translated when it's shown.
     pub status: Mutex<(&'static str, Vec<String>)>,
     ocr: AtomicBool,
     pdf: AtomicBool,
+    docs: AtomicBool,
     watchers: Mutex<Vec<notify::RecommendedWatcher>>,
     /// Wakes the indexer; set once it runs.
     tx: Mutex<Option<Sender<PathBuf>>>,
@@ -52,6 +56,7 @@ fn with_captures(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
 
 pub struct Hit {
     pub path: String,
+    pub kind: String,
     pub snippet: String,
 }
 
@@ -92,8 +97,15 @@ fn terms_of(q: &str) -> Vec<String> {
 /// How well `body` matches the query, or None if too few terms are in it. Every term must be there for one or
 /// two terms; longer queries may miss one (OCR often misreads a word). The whole phrase and closeness score highest.
 fn rank(body: &str, terms: &[String]) -> Option<i64> {
-    // lowercase fully here (not just ASCII) so ÜBER matches über; offsets stay inside `lb`, never the original
-    let lb = body.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    // in small letters (not just ASCII, so ÜBER matches über), with one space wherever there's white space
+    let mut lb = String::with_capacity(body.len());
+    for c in body.chars() {
+        if !c.is_whitespace() {
+            lb.extend(c.to_lowercase());
+        } else if !lb.is_empty() && !lb.ends_with(' ') {
+            lb.push(' ');
+        }
+    }
     let terms: Vec<String> = terms.iter().map(|t| t.to_lowercase()).collect();
     // words under 3 letters ("i", "to") are inside almost every text: they help the phrase, not the count
     let long: Vec<&String> = terms.iter().filter(|t| t.chars().count() >= 3).collect();
@@ -185,12 +197,18 @@ pub fn snippet(body: &str, terms: &[String]) -> String {
     out
 }
 
-fn kind_of(p: &Path, ocr: bool, pdf: bool) -> Option<&'static str> {
+/// What's read: images, PDFs, documents.
+pub type On = [bool; 3];
+const ALL: On = [true; 3];
+
+fn kind_of(p: &Path, [ocr, pdf, docs]: On) -> Option<&'static str> {
     let ext = p.extension()?.to_str()?.to_ascii_lowercase();
     if ocr && IMG_EXT.contains(&ext.as_str()) {
         Some("img")
     } else if pdf && ext == "pdf" {
         Some("pdf")
+    } else if docs {
+        crate::docs::kind(p)
     } else {
         None
     }
@@ -219,16 +237,18 @@ fn offline(roots: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 impl Content {
-    pub fn new(db: PathBuf, roots: Vec<PathBuf>, ocr: bool, pdf: bool) -> Content {
+    pub fn new(db: PathBuf, roots: Vec<PathBuf>, excluded: Vec<PathBuf>, [ocr, pdf, docs]: On) -> Content {
         // migrates the schema before the indexer thread opens its own connection
         Content {
             search_conn: Mutex::new(open_db(&db).ok()),
             db,
             roots: RwLock::new(with_captures(roots)),
+            excluded: RwLock::new(excluded),
             offline: Default::default(),
-            status: Mutex::new(("Reading text in images and PDFs…", vec![])),
+            status: Mutex::new(("Reading the text in your files…", vec![])),
             ocr: AtomicBool::new(ocr),
             pdf: AtomicBool::new(pdf),
+            docs: AtomicBool::new(docs),
             watchers: Default::default(),
             tx: Default::default(),
             rescan: AtomicBool::new(false),
@@ -236,18 +256,20 @@ impl Content {
         }
     }
 
-    fn kinds(&self) -> (bool, bool) {
-        (self.ocr.load(Relaxed) && can_ocr(), self.pdf.load(Relaxed))
+    fn kinds(&self) -> On {
+        [self.ocr.load(Relaxed) && can_ocr(), self.pdf.load(Relaxed), self.docs.load(Relaxed)]
     }
 
     /// New folders or switches from Settings, applied without a restart. Files in removed folders drop out on the next pass;
     /// what a switched-off kind already read is kept, so switching it back on doesn't read everything again.
-    pub fn configure(self: &Arc<Self>, roots: Vec<PathBuf>, ocr: bool, pdf: bool) {
+    pub fn configure(self: &Arc<Self>, roots: Vec<PathBuf>, excluded: Vec<PathBuf>, [ocr, pdf, docs]: On) {
+        *self.excluded.write().unwrap() = excluded;
         *self.roots.write().unwrap() = with_captures(roots);
         self.ocr.store(ocr, Relaxed);
         self.pdf.store(pdf, Relaxed);
+        self.docs.store(docs, Relaxed);
         if self.tx.lock().unwrap().is_none() {
-            if ocr || pdf {
+            if ocr || pdf || docs {
                 self.start();
             }
             return;
@@ -263,56 +285,74 @@ impl Content {
         }
     }
 
-    /// Empty `q` lists the newest files that have text.
+    /// Empty `q` lists the newest files that have text. An empty `kind` is every kind that's switched on.
     pub fn search(&self, q: &str, kind: &str, limit: usize) -> Vec<Hit> {
         let terms = terms_of(q);
         let g = self.search_conn.lock().unwrap();
         let Some(c) = g.as_ref() else { return vec![] };
         let long: Vec<&String> = terms.iter().filter(|t| t.chars().count() >= 3).collect();
-        let mut sql = "SELECT docs.path, docs.body FROM docs JOIN files ON files.path = docs.path WHERE docs.kind = ?1".to_string();
+        let mut sql = "SELECT docs.rowid FROM docs JOIN files ON files.path = docs.path WHERE (docs.kind = ?1 OR ?1 = '')".to_string();
         let mut args = vec![kind.to_string()];
-        // can't be opened now, and asking a missing network folder about every hit is slow
-        for r in self.offline.read().unwrap().iter() {
-            args.push(format!("{}{}", r.to_string_lossy().trim_end_matches(std::path::MAIN_SEPARATOR), std::path::MAIN_SEPARATOR));
-            sql += &format!(" AND substr(docs.path, 1, length(?{0})) <> ?{0}", args.len());
+        if kind.is_empty() {
+            let on = self.kinds();
+            sql += ["", " AND docs.kind <> 'img'"][!on[0] as usize];
+            sql += ["", " AND docs.kind <> 'pdf'"][!on[1] as usize];
+            sql += ["", " AND docs.kind IN ('img', 'pdf')"][!on[2] as usize];
         }
-        let rows = |sql: &str, args: Vec<String>| -> Vec<(String, String)> {
+        // can't be opened now, and asking a missing network folder about every hit is slow; what was just excluded goes with the next pass
+        for r in self.offline.read().unwrap().iter().chain(self.excluded.read().unwrap().iter()) {
+            args.push(format!("{}{}", r.to_string_lossy().trim_end_matches(std::path::MAIN_SEPARATOR), std::path::MAIN_SEPARATOR));
+            let case = if cfg!(windows) { " COLLATE NOCASE" } else { "" };
+            sql += &format!(" AND substr(docs.path, 1, length(?{0})) <> ?{0}{case}", args.len());
+        }
+        let ids = |sql: &str, args: Vec<String>| -> Vec<i64> {
             let Ok(mut st) = c.prepare(sql) else { return vec![] };
-            st.query_map(params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?))).map(|r| r.flatten().collect()).unwrap_or_default()
+            st.query_map(params_from_iter(args), |r| r.get(0)).map(|r| r.flatten().collect()).unwrap_or_default()
         };
-        let found = if long.is_empty() {
+        let mut found = if long.is_empty() {
             // trigram can't index terms under 3 characters: LIKE, newest first
             for t in &terms {
                 sql += &format!(" AND docs.body LIKE ?{} ESCAPE '\\'", args.len() + 1);
                 args.push(format!("%{}%", t.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")));
             }
-            rows(&format!("{sql} ORDER BY files.mtime DESC LIMIT {limit}"), args)
+            ids(&format!("{sql} ORDER BY files.mtime DESC LIMIT {limit}"), args)
         } else {
             // all long terms first, so old exact matches aren't pushed out by 2000 newer common-word files;
             // only when that finds fewer than asked for, add the any-term matches (OCR misreads words)
+            // texts with the only word there is are all as good: the newest ones will do
+            let most = if terms.len() == 1 { limit } else { 2000 };
             let query = |join: &str| {
                 let expr = long.iter().map(|t| format!("\"{}\"", t.replace('"', "\"\""))).collect::<Vec<_>>().join(join);
                 let mut a = args.clone();
                 a.push(expr);
-                rows(&format!("{sql} AND docs MATCH ?{} ORDER BY files.mtime DESC LIMIT 2000", a.len()), a)
+                ids(&format!("{sql} AND docs MATCH ?{} ORDER BY files.mtime DESC LIMIT {most}", a.len()), a)
             };
-            let mut cands = query(" AND ");
-            if cands.len() < limit {
+            let all = query(" AND ");
+            if all.len() < limit && long.len() > 1 {
                 let mut seen = HashSet::new();
-                cands = query(" OR ").into_iter().chain(cands).filter(|r| seen.insert(r.0.clone())).collect();
+                query(" OR ").into_iter().chain(all).filter(|id| seen.insert(*id)).collect()
+            } else {
+                all
             }
-            let mut ranked: Vec<(i64, usize, (String, String))> = cands.into_iter().enumerate().filter_map(|(i, r)| rank(&r.1, &terms).map(|s| (s, i, r))).collect();
-            ranked.sort_by_key(|(s, i, _)| (-s, *i)); // ties: newest first (candidates come newest first)
-            ranked.into_iter().take(limit).map(|(_, _, r)| r).collect()
         };
-        found.into_iter().filter(|(p, _)| Path::new(p).exists()).map(|(path, body)| Hit { snippet: snippet(&body, &terms), path }).collect()
+        // one text at a time: 2000 long ones at once would take hundreds of MB
+        let Ok(mut read) = c.prepare("SELECT path, kind, body FROM docs WHERE rowid = ?1") else { return vec![] };
+        if terms.len() > 1 && !long.is_empty() {
+            let mut ranked: Vec<(i64, i64)> = found.into_iter().filter_map(|id| Some((read.query_row([id], |r| Ok(rank(r.get_ref(2)?.as_str()?, &terms))).ok()??, id))).collect();
+            ranked.sort_by_key(|r| -r.0); // ties: newest first, as they came
+            ranked.truncate(limit);
+            found = ranked.into_iter().map(|r| r.1).collect();
+        }
+        let hit = |id| read.query_row([id], |r| Ok(Hit { path: r.get(0)?, kind: r.get(1)?, snippet: snippet(r.get_ref(2)?.as_str()?, &terms) })).ok();
+        found.into_iter().filter_map(hit).filter(|h| Path::new(&h.path).exists()).collect()
     }
 
-    pub fn counts(&self) -> (i64, i64) {
+    /// Images, PDFs and documents with text.
+    pub fn counts(&self) -> [i64; 3] {
         let g = self.search_conn.lock().unwrap();
-        let Some(c) = g.as_ref() else { return (0, 0) };
-        let n = |k: &str| c.query_row("SELECT count(*) FROM docs WHERE kind=?1", [k], |r| r.get(0)).unwrap_or(0);
-        (n("img"), n("pdf"))
+        let Some(c) = g.as_ref() else { return [0; 3] };
+        let n = |is: &str| c.query_row(&format!("SELECT count(*) FROM docs WHERE kind {is}"), [], |r| r.get(0)).unwrap_or(0);
+        [n("= 'img'"), n("= 'pdf'"), n("NOT IN ('img', 'pdf')")]
     }
 
     fn set_status(&self, s: &'static str, args: &[&dyn ToString]) {
@@ -320,11 +360,11 @@ impl Content {
     }
 
     fn done(&self) {
-        let (i, p) = self.counts();
+        let [i, p, d] = self.counts();
         if self.ocr.load(Relaxed) && !can_ocr() {
             return self.set_status("Install tesseract-ocr and restart Seek to search the text in images", &[]);
         }
-        self.set_status("Text found in {0} images and {1} PDFs · watching for new ones", &[&i, &p]);
+        self.set_status("Text found in {0} images, {1} PDFs and {2} documents · watching for new ones", &[&i, &p, &d]);
     }
 
     pub fn status(&self) -> String {
@@ -343,7 +383,7 @@ impl Content {
         });
     }
 
-    /// (Re)create one watcher per folder; each sends image/PDF paths (the indexer checks the switches).
+    /// (Re)create one watcher per folder; each sends the paths of files that can be read (the indexer checks the switches).
     fn watch(&self) {
         let Some(tx) = self.tx.lock().unwrap().clone() else { return };
         let mut ws = self.watchers.lock().unwrap();
@@ -353,7 +393,7 @@ impl Content {
             let w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
                 let Ok(ev) = res else { return };
                 if matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)) {
-                    for p in ev.paths.into_iter().filter(|p| kind_of(p, true, true).is_some() && !skipped(p.strip_prefix(&base).unwrap_or(p))) {
+                    for p in ev.paths.into_iter().filter(|p| kind_of(p, ALL).is_some() && !skipped(p.strip_prefix(&base).unwrap_or(p))) {
                         let _ = tx.send(p);
                     }
                 }
@@ -438,8 +478,12 @@ impl Content {
         // A path that is not UTF-8 cannot be stored without turning its bad bytes into U+FFFD, which is not the
         // file on disk: skip it instead of indexing a path that cannot be opened.
         let Some(ps) = p.to_str() else { return Ok(None) };
-        let (ocr, pdf) = self.kinds();
-        let Some(kind) = kind_of(p, ocr, pdf) else { return Ok(None) };
+        let Some(kind) = kind_of(p, self.kinds()) else { return Ok(None) };
+        if inside(p, &self.excluded.read().unwrap()) {
+            c.execute("DELETE FROM files WHERE path=?1", [ps])?;
+            c.execute("DELETE FROM docs WHERE path=?1", [ps])?;
+            return Ok(None);
+        }
         let md = match std::fs::metadata(p) {
             Ok(md) if md.is_file() => md,
             _ => {
@@ -471,15 +515,17 @@ impl Content {
         };
         let mut todo = vec![];
         let mut seen = HashSet::new();
-        let (ocr, pdf) = self.kinds();
+        let on = self.kinds();
         let roots = self.roots.read().unwrap().clone();
-        for root in &roots {
-            let walk = jwalk::WalkDir::new(root).skip_hidden(true).process_read_dir(|_, _, _, children| {
-                children.retain(|c| c.as_ref().is_ok_and(|e| !(e.file_type.is_dir() && SKIP_DIRS.contains(&e.file_name.to_string_lossy().to_lowercase().as_str()))))
+        let excluded = Arc::new(self.excluded.read().unwrap().clone());
+        for root in roots.iter().filter(|r| !inside(r, &excluded)) {
+            let excluded = excluded.clone();
+            let walk = jwalk::WalkDir::new(root).skip_hidden(true).process_read_dir(move |_, _, _, children| {
+                children.retain(|c| c.as_ref().is_ok_and(|e| !(e.file_type.is_dir() && (SKIP_DIRS.contains(&e.file_name.to_string_lossy().to_lowercase().as_str()) || inside(&e.path(), &excluded)))))
             });
             for e in walk.into_iter().flatten().filter(|e| e.file_type.is_file()) {
                 let p = e.path();
-                if kind_of(&p, ocr, pdf).is_none() {
+                if kind_of(&p, on).is_none() {
                     continue;
                 }
                 let Ok(md) = e.metadata() else { continue };
@@ -490,10 +536,10 @@ impl Content {
                 }
             }
         }
-        let switched_off = |p: &Path| kind_of(p, true, true).is_some() && kind_of(p, ocr, pdf).is_none() && roots.iter().any(|r| p.starts_with(r));
+        let switched_off = |p: &Path| kind_of(p, ALL).is_some() && kind_of(p, on).is_none() && roots.iter().any(|r| p.starts_with(r));
         let offline = offline(&roots); // after the walk, so a drive pulled out during it counts too
         *self.offline.write().unwrap() = offline.clone();
-        let forget: Vec<&String> = known.keys().filter(|k| !seen.contains(*k) && !switched_off(Path::new(k.as_str())) && gone(Path::new(k.as_str()), &roots, &offline)).collect();
+        let forget: Vec<&String> = known.keys().filter(|k| { let p = Path::new(k.as_str()); !seen.contains(*k) && (inside(p, &excluded) || (!switched_off(p) && gone(p, &roots, &offline))) }).collect();
         let t = c.unchecked_transaction()?;
         for k in forget {
             t.execute("DELETE FROM files WHERE path=?1", [k])?;
@@ -538,7 +584,11 @@ impl Content {
 
 fn read_text(p: &Path, kind: &str) -> String {
     let Some(ps) = p.to_str() else { return String::new() };
-    let text = if kind == "img" { ocr_image(ps) } else { pdf_text_isolated(ps) };
+    let text = match kind {
+        "img" => ocr_image(ps),
+        "pdf" => pdf_text_isolated(ps),
+        _ => crate::docs::text(p),
+    };
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -567,12 +617,14 @@ fn low_priority_thread() {
     // shortcut: no idle priority on Linux yet; use SCHED_IDLE via libc if indexing ever competes with the desktop
 }
 
+/// Only in a child process: a broken PDF can take it down.
+pub fn pdf_all(path: &str) -> String {
+    std::panic::catch_unwind(|| pdf_extract::extract_text(path)).ok().and_then(Result::ok).unwrap_or_default()
+}
+
 /// Entry point for the child process: `seek --pdf-text <file>` prints the PDF's text.
 pub fn pdf_text(path: &str) -> String {
-    let mut s = match std::panic::catch_unwind(|| pdf_extract::extract_text(path)) {
-        Ok(Ok(s)) => s,
-        _ => String::new(),
-    };
+    let mut s = pdf_all(path);
     if s.len() > 400_000 {
         let mut cut = 400_000;
         while !s.is_char_boundary(cut) {
@@ -806,7 +858,7 @@ mod tests {
         let db = std::env::temp_dir().join(format!("seek-test-nonascii-{}.db", std::process::id()));
         let _ = std::fs::remove_file(&db);
         let me = std::env::current_exe().unwrap().to_string_lossy().to_string();
-        let ct = Content::new(db.clone(), vec![], true, true);
+        let ct = Content::new(db.clone(), vec![], vec![], ALL);
         store(&open_db(&ct.db).unwrap(), Path::new(&me), "pdf", 1, "ÜBER ALLES ПРИВЕТ").unwrap();
         assert_eq!(ct.search("über привет", "pdf", 10).len(), 1, "FTS and rank both find non-ASCII capitals");
         drop(ct);
@@ -834,13 +886,16 @@ mod tests {
             c.execute("INSERT INTO files VALUES(?1, 5, 'pdf')", [&me]).unwrap();
             c.execute("INSERT INTO docs(path, kind, body) VALUES(?1, 'pdf', 'Invoice number 4471 for brightwater.io Acme Corp')", [&me]).unwrap();
         }
-        let ct = Content::new(db.clone(), vec![], true, true);
+        let ct = Content::new(db.clone(), vec![], vec![], ALL);
         assert_eq!(ct.search("ghtwat", "pdf", 10).len(), 1, "substring inside a word");
         assert_eq!(ct.search("ACME invo", "pdf", 10).len(), 1, "case-insensitive, several terms");
         assert_eq!(ct.search("acme 44", "pdf", 10).len(), 1, "short term via LIKE");
         assert_eq!(ct.search("44", "pdf", 10).len(), 1, "only short terms");
         assert!(ct.search("acme zebra", "pdf", 10).is_empty());
         assert!(ct.search("acme", "img", 10).is_empty());
+        assert_eq!(ct.search("acme", "", 10)[0].kind, "pdf", "every kind at once");
+        ct.pdf.store(false, Relaxed);
+        assert!(ct.search("acme", "", 10).is_empty(), "but not what's switched off");
         assert!(ct.search("\" OR ( NEAR %_", "pdf", 10).is_empty(), "hostile input is literal");
         assert_eq!(ct.search("", "pdf", 10).len(), 1, "empty query lists newest");
         assert!(ct.search("bright", "pdf", 10)[0].snippet.contains("«bright»water"));
@@ -857,7 +912,7 @@ mod tests {
         let typo = dir.join("typo.pdf");
         std::fs::write(&old, "x").unwrap();
         std::fs::write(&typo, "x").unwrap();
-        let ct = Content::new(dir.join("t.db"), vec![dir.clone()], false, true);
+        let ct = Content::new(dir.join("t.db"), vec![dir.clone()], vec![], [false, true, false]);
         let c = open_db(&ct.db).unwrap();
         store(&c, &old, "pdf", 1, "notes for the quarterly budget").unwrap();
         store(&c, &typo, "pdf", 10_000_000, "notes for the quarterly budge").unwrap();
@@ -899,7 +954,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let bad = dir.join(OsString::from_vec(b"bad\xff.pdf".to_vec()));
         std::fs::write(&bad, b"%PDF-1.4").unwrap();
-        let ct = Content::new(dir.join("t.db"), vec![dir.clone()], false, true);
+        let ct = Content::new(dir.join("t.db"), vec![dir.clone()], vec![], [false, true, false]);
         let c = open_db(&ct.db).unwrap();
         let count = || c.query_row("SELECT count(*) FROM files", [], |r| r.get::<_, i64>(0)).unwrap();
         assert!(ct.wants(&c, &bad, None).unwrap().is_none(), "a path that is not UTF-8 is skipped");
@@ -919,7 +974,7 @@ mod tests {
     fn switching_off_keeps_what_was_read() {
         let dir = std::env::temp_dir().join(format!("seek-off-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let ct = Content::new(dir.join("t.db"), vec![dir.clone()], false, false);
+        let ct = Content::new(dir.join("t.db"), vec![dir.clone()], vec![], [false; 3]);
         let c = open_db(&ct.db).unwrap();
         store(&c, &dir.join("a.pdf"), "pdf", 1, "kept").unwrap();
         store(&c, &std::env::temp_dir().join("seek-other-folder").join("b.pdf"), "pdf", 1, "folder was removed").unwrap();
@@ -940,7 +995,7 @@ mod tests {
         let (usb, away) = (dir.join("usb"), dir.join("away"));
         std::fs::create_dir_all(&usb).unwrap();
         std::fs::create_dir_all(dir.join("home")).unwrap();
-        let ct = Content::new(dir.join("t.db"), vec![usb.clone(), dir.join("home")], true, true);
+        let ct = Content::new(dir.join("t.db"), vec![usb.clone(), dir.join("home")], vec![], ALL);
         let c = open_db(&ct.db).unwrap();
         let (_tx, rx) = std::sync::mpsc::channel();
         let add = |p: PathBuf| {
@@ -974,6 +1029,17 @@ mod tests {
         assert!(ct.drive_is_back());
         ct.pass(&c, &rx).unwrap();
         assert_eq!(found("invoice", 9), 4, "back without reading anything again");
+        *ct.excluded.write().unwrap() = vec![usb.clone()];
+        assert_eq!(found("invoice", 9), 1, "an excluded folder is hidden at once");
+        ct.pass(&c, &rx).unwrap();
+        assert_eq!(kept(), 1, "and forgotten with the next pass");
+        #[cfg(windows)]
+        {
+            *ct.excluded.write().unwrap() = vec![PathBuf::from(usb.to_string_lossy().to_uppercase())];
+            assert_eq!(found("invoice", 9), 1, "however it is written");
+        }
+        ct.excluded.write().unwrap().clear();
+        add(usb.join("0.pdf"));
         ct.roots.write().unwrap().retain(|r| *r != usb);
         ct.pass(&c, &rx).unwrap();
         assert_eq!(kept(), 1, "a folder removed in Settings is still forgotten");
@@ -1014,7 +1080,7 @@ mod real_files {
             let _ = GetProcessHandleCount(GetCurrentProcess(), &mut handles);
             println!("{what:<34} {:4} MB private, {handles} handles", m.PrivateUsage >> 20);
         };
-        let pics: Vec<String> = jwalk::WalkDir::new(std::env::var("SEEK_DIR").unwrap()).into_iter().flatten().map(|e| e.path()).filter(|p| super::kind_of(p, true, false).is_some()).map(|p| p.to_string_lossy().into_owned()).take(400).collect();
+        let pics: Vec<String> = jwalk::WalkDir::new(std::env::var("SEEK_DIR").unwrap()).into_iter().flatten().map(|e| e.path()).filter(|p| super::kind_of(p, [true, false, false]).is_some()).map(|p| p.to_string_lossy().into_owned()).take(400).collect();
         show("start");
         let apps = crate::apps::load();
         show(&format!("{} apps listed", apps.len()));

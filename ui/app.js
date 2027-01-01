@@ -18,6 +18,7 @@ let menu = null;     // { item, acts, sel } while the actions menu is open
 let armed = null;    // row waiting for a second Enter to confirm
 let seq = Date.now(); // not 0: the backend skips anything older than the newest it has seen, also after a page reload
 let info = { os: 'windows', icons: true };
+let talk = null;     // { path, back, item } while a chat or an issue is open
 let prompt = null;   // the Wi-Fi network whose password is being typed
 let busy = '';       // "Connecting to…" while Windows works on it
 let error = '';
@@ -47,13 +48,25 @@ const P = {
   trash: '<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>',
   gone: '<path d="M4 7h16M6 7l1 13h10l1-13M9 7V4h6v3M10 11.5l4 5M14 11.5l-4 5"/>',
   props: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+  swap: '<path d="M4 8h14M14.5 4.5 18 8l-3.5 3.5M20 16H6M9.5 12.5 6 16l3.5 3.5"/>',
+  stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="2"/>',
   clip: '<rect x="5" y="4" width="14" height="17" rx="2"/><path d="M9 4V3h6v1M9 10h6M9 14h6"/>',
+  table: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9.3h18M3 14.7h18M9 4v16"/>',
+  slides: '<path d="M3 4h18M5 4v11h14V4M12 15v3M8.5 21l3.5-3 3.5 3"/>',
+  search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/>',
   text: '<path d="M4 6h16M4 10h16M4 14h10M4 18h7"/>',
   emoji: '<circle cx="12" cy="12" r="9"/><path d="M8.5 14.5a4.5 4.5 0 0 0 7 0M9 9.5h.01M15 9.5h.01"/>',
   wifi: '<path d="M2.5 9.5a14 14 0 0 1 19 0M6 13.2a9 9 0 0 1 12 0M9.4 16.8a4 4 0 0 1 5.2 0M12 20h.01"/>',
   nowifi: '<path d="M3 3l18 18M8.5 11.4A9 9 0 0 0 6 13.2M2.5 9.5a14 14 0 0 1 4-2.5M11 5.8a14 14 0 0 1 10.5 3.7M15 11.5a9 9 0 0 1 3 1.7M9.4 16.8a4 4 0 0 1 5.2 0M12 20h.01"/>',
   key: '<circle cx="8" cy="15" r="4.5"/><path d="m11.2 11.8 8.3-8.3M16 7l3 3"/>',
   hide: '<path d="M3 3l18 18M10.5 5.2A10 10 0 0 1 21 12a13 13 0 0 1-2.2 3.2M6.5 6.8A13 13 0 0 0 3 12a10 10 0 0 0 13.5 5.3"/>',
+  clock: '<circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2M9.5 2.5h5"/>',
+  github: '<circle cx="12" cy="12" r="8.5"/>',
+  place: '<path d="M12 21s-7-6.2-7-11a7 7 0 0 1 14 0c0 4.8-7 11-7 11z"/><circle cx="12" cy="10" r="2.5"/>',
+  disk: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M3 13h18M16.5 15.5h.01"/>',
+  chat: '<path d="M4 5h16v11h-8l-4.5 4v-4H4z"/><path d="M8.5 9.5h7M8.5 12.5h4"/>',
+  back: '<path d="M4 5v5h5"/><path d="M4.6 10a8 8 0 1 1-.4 4.5"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6 7 7M17 17l1.4 1.4M18.4 5.6 17 7M7 17l-1.4 1.4"/>',
   pin: '<path d="M9 4h6l-1 6 4 4H6l4-4z"/><path d="M12 14v7"/>',
 };
 const svg = (k) => `<svg viewBox="0 0 24 24">${P[k] || P.file}</svg>`;
@@ -79,8 +92,8 @@ function glyphFor(p) {
   return 'file';
 }
 
-const COMMANDS = { '/img ': 'image', '/pdf ': 'pdf', '/clip ': 'clip', '/emoji ': 'emoji', '/wifi ': 'wifi', '> ': 'shell', 'g ': 'web' };
-const SYS = { 'wifi-on': 'wifi', 'wifi-off': 'nowifi', 'wifi-settings': 'props', 'location-settings': 'props', settings: 'props', ossettings: 'props' };
+const COMMANDS = { '/img ': 'image', '/pdf ': 'pdf', '/word ': 'text', '/excel ': 'table', '/ppt ': 'slides', '/text ': 'text', '/find ': 'search', '/convert ': 'swap', '/clip ': 'clip', '/emoji ': 'emoji', '/wifi ': 'wifi', '/ai ': 'chat', '/github ': 'github', '/lost ': 'back', '/storage ': 'disk', '/weather ': 'sun', '/timer ': 'clock', '> ': 'shell', 'g ': 'web' };
+const SYS = { 'wifi-on': 'wifi', 'wifi-off': 'nowifi', 'wifi-settings': 'props', 'location-settings': 'props', 'weather-c': 'sun', 'weather-f': 'sun', settings: 'props', ossettings: 'props' };
 // bars by signal strength, a lock if it needs a password
 function wifiIcon(state) {
   const bars = parseInt(state) || 0;
@@ -89,18 +102,33 @@ function wifiIcon(state) {
   return `<svg viewBox="0 0 24 24"${on}><path d="M12 20h.01"/>${arc.map((d, i) => `<path d="${d}"${bars > i + 1 ? '' : ' opacity=".25"'}/>`).join('')}</svg>${state.includes('secure') ? '<svg class="lock" viewBox="0 0 12 12"><rect x="2" y="5" width="8" height="6" rx="1.5"/><path d="M4 5V3.6a2 2 0 0 1 4 0V5"/></svg>' : ''}`;
 }
 
+// a website without a logo here: its icon as a browser on this PC saved it, else its letter
+const siteIcon = (url) => SeekLogos.of(url, (host, letter) => (!info.icons ? letter :
+  `<img class="site" src="${esc(iconUrl(`site:${host}`))}" draggable="false" data-g="${letter.replace(/"/g, '&quot;')}">`));
+
 function iconFor(it) {
   const p = it.path || '';
+  if (it.data?.bytes !== undefined) return SeekPanel.dot(it);
   switch (it.kind) {
     case 'app': return realIcon(iconUrl(p), 'app');
     case 'dir': return realIcon(iconUrl(p), 'folder');
     case 'calc': return '<span class="calc">=</span>';
-    case 'web': return SeekLogos.of(it.icon || p) || svg('web');
-    case 'url': return SeekLogos.of(p) || svg('link');
+    case 'web': return siteIcon(it.icon || p) || svg('web');
+    case 'url': return siteIcon(p) || svg('link');
     case 'wifi': return wifiIcon(it.icon || '');
     case 'shell': return svg('shell');
-    case 'sys': return svg(SYS[p] || 'power');
-    case 'hint': return SeekLogos.of(it.icon) || svg(COMMANDS[p] || 'slash');
+    case 'sys': return svg(p.startsWith('storage-scan:') ? 'back' : SYS[p] || 'power');
+    case 'day': return SeekPanel.sky(it.data.icon);
+    case 'place': return svg('place');
+    case 'timer': case 'newtimer': return svg('clock');
+    case 'convert': { const to = p.slice(0, p.indexOf('|')); return realIcon(iconUrl(`x.${to}`), glyphFor(`x.${to}`)); }
+    case 'stop': return svg('stop');
+    case 'bin': return svg(glyphFor(it.title));
+    case 'hint': if (p === '/github ') return SeekLogos.of('https://github.com');
+      return siteIcon(it.icon) || svg(COMMANDS[p] || COMMANDS[p.split(' ')[0] + ' '] || 'slash');
+    case 'issue': return SeekTalk.mark(it.data || {});
+    case 'repo': return svg('folder');
+    case 'ask': case 'chat': return SeekLogos.of(it.icon) || (it.icon ? realIcon(iconUrl(it.icon), 'chat') : svg('chat'));
     case 'info': return svg('info');
     case 'clip': return svg('clip');
     case 'snip': return svg('text');
@@ -113,7 +141,7 @@ function iconFor(it) {
 // ---------- text helpers ----------
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 function highlight(title) {
-  const terms = input.value.replace(/^\/(img|pdf|clip|emoji|wifi)\b/i, '').toLowerCase().split(/\s+/).filter((t) => t.length > 0);
+  const terms = input.value.replace(/^\/(img|pdf|word|excel|ppt|text|find|clip|emoji|wifi|lost|weather|timer|storage|ai|github|gh|convert)\b/i, '').replace(/^.*[\\/]/, '').replace(/ (to|a|en|as|into) \S*$/i, '').toLowerCase().split(/\s+/).filter((t) => t.length > 0);
   let out = '', i = 0;
   const low = title.toLowerCase();
   while (i < title.length) {
@@ -127,13 +155,17 @@ const snippet = (s) => esc(s).replace(/«/g, '<mark>').replace(/»/g, '</mark>')
 
 // ---------- actions menu ----------
 const PASTES = ['clip', 'emoji', 'snip'];
-const FILES = ['app', 'file', 'dir', 'img', 'pdf'];
+const FILES = ['app', 'file', 'dir', 'img', 'pdf', 'doc'];
 // what Enter does to a result, for the footer
 function verb(it) {
   if (PASTES.includes(it.kind)) return info.os === 'windows' ? 'Paste' : 'Copy';
   if (it.kind === 'wifi') return joinable(it) ? 'Connect' : 'Options';
-  return { calc: 'Copy', shell: 'Run', sys: 'Run', hint: 'Choose', web: 'Search', info: '' }[it.kind] ?? 'Open';
+  if (inStorage() && it.kind === 'file') return 'Options';
+  return { calc: 'Copy', day: 'Copy', shell: 'Run', sys: 'Run', place: 'Choose', newtimer: 'Start', timer: 'Stop', chat: 'Open', issue: 'Read', repo: 'Choose', ask: it.data?.text ? 'Send' : 'Choose who', bin: 'Put back', source: 'Choose', convert: 'Convert', stop: 'Stop', hint: 'Choose', web: 'Search', info: '' }[it.kind] ?? 'Open';
 }
+/** The folder /storage shows; its path ends the search text. */
+const inStorage = () => box.classList.contains('storage');
+const converts = (p) => (info.converts || []).includes(p.split('.').pop().toLowerCase());
 const joinable = (it) => it.group === 'In range' || it.group === 'Other';
 const isSaved = (it) => it.icon.includes('saved') || it.group === 'Connected';
 function actionsFor(it) {
@@ -155,6 +187,7 @@ function actionsFor(it) {
     if (isSaved(it)) add('forget', 'Forget network', 'You need the password to join it again', null, 'trash', true);
     return A;
   }
+  if (['chat', 'ask', 'issue'].includes(it.kind)) return agentActions(it, add, A);
   const unsuggest = () => it.group === 'Suggestions' && add('unsuggest', "Don't suggest this", 'It can come back if you keep using it', null, 'hide');
   if (!FILES.includes(it.kind)) {
     add('open', it.title, it.sub, 'Enter', 'open', it.confirm);
@@ -174,6 +207,10 @@ function actionsFor(it) {
   if (!storeApp && it.kind !== 'app') add('quick', win ? 'Add to Quick Access' : 'Add to bookmarks', 'Pin it in the file manager sidebar', null, 'pin');
   if (!storeApp) add('copy_path', 'Copy path', 'Copy the full path to the clipboard', 'Ctrl+C', 'copy');
   add('copy_name', 'Copy name', 'Copy the name to the clipboard', null, 'copy');
+  if (converts(p)) add('convert', 'Convert to…', 'A copy in another format, next to the original', null, 'swap');
+  if (info.ai && it.kind !== 'app') add('ai', 'Which AI chat changed this?', 'And what you asked for', null, 'chat');
+  if (info.agents && it.kind === 'dir') { add('pick', 'Use it for AI agents', 'What you ask with /ai is done in this folder', null, 'chat'); A[A.length - 1].q = { dir: p }; }
+  if (win && !['app', 'dir'].includes(it.kind)) add('origin', 'Where is it from?', 'Open the website it was downloaded from', null, 'web');
   if (!storeApp && it.kind !== 'dir' && (win ? runnable : !/\.[^/]*$/.test(p))) add('admin', win ? 'Run as administrator' : 'Run as root (pkexec)', 'Elevated', 'Ctrl+Shift+Enter', 'shield');
   if (win && !storeApp && it.kind !== 'dir' && it.kind !== 'app') add('openwith', 'Open with…', 'Pick which app opens it', null, 'open');
   if (win && !storeApp) add('props', 'Properties', 'Windows file properties', null, 'props');
@@ -183,6 +220,30 @@ function actionsFor(it) {
     add('trash', win ? 'Move to Recycle Bin' : 'Move to Trash', 'You can restore it from there', 'Del', 'trash', true);
     add('delete', 'Delete permanently', "This can't be undone", 'Shift+Del', 'gone', true);
   }
+  return A;
+}
+
+/** Chats, issues and the row that asks: what to do with it, then who gets it and where. */
+function agentActions(it, add, A) {
+  const p = it.path, d = it.data?.desk, issue = it.kind === 'issue', chat = it.kind === 'chat';
+  const pick = (group, title, sub, q, on, more) => A.push({ id: 'pick', group, title, sub, q, on, key: null, confirm: false, ...more });
+  if (!talk && !issue && chat) add('talk', 'Open', 'Read it and answer it here', 'Enter', 'chat');
+  if (!talk && issue) add('talk', 'Read', '', 'Enter', 'text');
+  if (issue) { add('web', 'Open on GitHub', '', null, 'web'); add('copy', 'Copy link', p, null, 'copy'); }
+  if (chat) {
+    if (it.data?.live === true && it.data.mine === true) add('stop', 'Stop it', 'What it did so far stays', null, 'stop', true);
+    if (d?.who) add('hand', tr('Continue with {0}', d.who.name), 'It gets what was said last and which files were changed', null, 'chat');
+    add('folder', 'Open its folder', '', 'Ctrl+Enter', 'folder');
+    const t3 = it.icon && !/^https?:/.test(it.icon);
+    add('terminal', t3 ? 'Open T3 Code' : 'Continue in a terminal', '', null, t3 ? 'open' : 'shell');
+    if (!t3) add('copy', 'Copy the command', 'To continue it in a terminal of your own', null, 'copy');
+  }
+  if (!d) return A;
+  const same = (w) => d.who && w.tool === d.who.tool && w.provider === d.who.provider && w.model === d.who.model;
+  // the folder is one click away even with forty models above it
+  if (!chat) d.dirs.forEach((x, i) => pick('In which folder', x.replace(/[\\/]+$/, '').split(/[\\/]/).pop(), x, { dir: x }, i === 0, { icon: 'folder' }));
+  if (!issue && !it.data.about) pick('May it run commands?', tr(d.full ? 'Anything, without asking' : 'Only edit files'), tr('Enter changes it. T3 Code has its own setting'), { full: !d.full }, false, { icon: 'shield', confirm: !d.full, ask: tr('It could then run any command on this PC. Press Enter again') });
+  d.crew.forEach((w) => pick(chat ? 'Who to continue with' : 'Who does it', w.name, w.tool, { who: w }, same(w), { icon: 'chat', logo: w.icon }));
   return A;
 }
 
@@ -199,7 +260,7 @@ function makeRow() {
   const el = document.createElement('div');
   el.className = 'row';
   el.setAttribute('role', 'option');
-  el.innerHTML = '<div class="ic"></div><div class="tx"><div class="t"></div><div class="s" hidden></div></div><kbd hidden></kbd>';
+  el.innerHTML = '<div class="ic"></div><div class="tx"><div class="t"></div><div class="s" hidden></div></div><div class="right" hidden></div><kbd hidden></kbd>';
   el.addEventListener('mousemove', (e) => {
     // Chromium fires mousemove when rows change under a still pointer; only real movement selects
     if (e.screenX === lastMouse[0] && e.screenY === lastMouse[1]) return;
@@ -214,21 +275,24 @@ function makeRow() {
 // update a row in place, only touching the parts that changed so icons don't reload while typing
 function fillRow(el, r, i) {
   const icEl = el.firstElementChild, txEl = icEl.nextElementSibling;
-  const tEl = txEl.firstElementChild, sEl = tEl.nextElementSibling, kEl = txEl.nextElementSibling;
+  const tEl = txEl.firstElementChild, sEl = tEl.nextElementSibling, rEl = txEl.nextElementSibling, kEl = rEl.nextElementSibling;
   const p = el._p || (el._p = {});
   let ic, title, sub, warn = false;
   if (menu) {
-    ic = svg(r.icon); title = esc(r.title); sub = esc(r.sub);
+    ic = SeekLogos.of(r.logo) || (r.logo ? realIcon(iconUrl(r.logo), r.icon) : svg(r.icon)); title = esc(r.title); sub = esc(r.sub);
   } else {
     ic = iconFor(r);
-    title = [...FILES, 'clip', 'emoji', 'wifi'].includes(r.kind) ? highlight(r.title) : esc(r.title);
-    sub = r.kind === 'img' || r.kind === 'pdf' ? snippet(r.sub) : esc(r.sub);
+    title = r.group !== 'Ready' && [...FILES, 'clip', 'emoji', 'wifi', 'source'].includes(r.kind) ? highlight(r.title) : esc(r.title);
+    sub = ['img', 'pdf', 'doc', 'chat'].includes(r.kind) ? snippet(r.sub) : esc(r.sub);
   }
   if (armed === r) { sub = esc(r.ask || tr('Press Enter again to confirm')); warn = true; }
   if (p.ic !== ic) { p.ic = ic; icEl.innerHTML = ic; }
   if (p.t !== title) { p.t = title; tEl.innerHTML = title; }
   const sKey = sub + (warn ? '\1' : '');
   if (p.s !== sKey) { p.s = sKey; sEl.innerHTML = sub; sEl.className = warn ? 's warn' : 's'; sEl.hidden = !sub; }
+  const right = menu ? (r.on ? '✓' : '') : r.kind === 'issue' ? SeekTalk.labels(r.data?.labels, 2) + (r.data?.comments ? `<span class="said">${r.data.comments}</span>` : '') : r.kind === 'day' ? SeekPanel.range(r, items) : r.data?.bytes !== undefined ? esc(SeekPanel.size(r.data.bytes)) + (r.kind === 'dir' ? ' ›' : '') : '';
+  if (p.r !== right) { p.r = right; rEl.innerHTML = right; rEl.hidden = !right; rEl.className = r.kind === 'day' ? 'right days' : 'right'; }
+  el.classList.toggle('live', !menu && r.data?.live === true);
   const badge = i < 9 && r.kind !== 'info' ? `Alt+${i + 1}` : '';
   if (p.b !== badge) { p.b = badge; kEl.textContent = badge; kEl.hidden = !badge; }
 }
@@ -238,13 +302,27 @@ function headFor(name) {
   if (!heads[name]) {
     heads[name] = document.createElement('div');
     heads[name].className = 'head';
-    heads[name].textContent = tr(name);
   }
+  heads[name].textContent = tr(name);
   return heads[name];
 }
 
+const PANEL = {
+  picture: (it) => realIcon(iconUrl(it.path) + '?preview', 'image'),
+  snippet: (s) => snippet(s),
+  select: (it) => { const i = menu ? -1 : items.indexOf(it); if (i >= 0 && i !== sel) { sel = i; paintSel(); scrollToSel(); } },
+  open: (path) => enter(path),
+  up: () => up(),
+};
+// Six rows are on screen and the list can have a hundred: the rest is drawn when it's scrolled to. Each row costs time
+// on every keystroke, and an icon that Seek has to look up
+let whole = false;
+list.addEventListener('scroll', () => { if (!menu && domRows.length < items.length && list.scrollTop > 0) { whole = true; render(); } }, { passive: true });
+
 function render() {
-  const rs = rows();
+  // while the actions are open the chart stays as it is
+  const panel = menu ? 'menu' : SeekPanel.show(items, PANEL);
+  const all = rows(), rs = whole || ['menu', 'storage', 'weather'].includes(panel) ? all : all.slice(0, Math.max(10, sel + 7));
   const old = rowByKey;
   const next = new Map();
   const els = [];
@@ -274,7 +352,7 @@ function render() {
     }
     next.set(k, el);
     els.push(el);
-    if (!menu && r.group && r.group !== rs[i - 1]?.group) flow.push(headFor(r.group));
+    if (r.group && r.group !== rs[i - 1]?.group) flow.push(headFor(r.group));
     flow.push(el);
   });
   // keyed reorder without detaching rows that stayed put
@@ -284,11 +362,14 @@ function render() {
     else list.insertBefore(el, ref);
   }
   while (ref) { const n = ref.nextSibling; ref.remove(); ref = n; }
+  // the scrollbar knows about the rest; set once the rows are in, or the list jumps back when they're drawn
+  list.style.setProperty('--more', `${50 * (all.length - rs.length)}px`);
   rowByKey = next;
   domRows = els;
   list.hidden = rs.length === 0;
   if (!rs.length) list.scrollTop = 0;
-  box.classList.toggle('has-rows', rs.length > 0);
+  box.classList.toggle('has-rows', rs.length > 0 || !!talk);
+  SeekTalk.el.hidden = !talk || !!menu;
   renderGhost();
   if (!animate) glide(was);
   paintSel(!(rs.length && (fresh === rs.length || animate)));
@@ -336,6 +417,7 @@ function paintSel(live = true) {
     el.setAttribute('aria-selected', on);
   });
   placeGlider(live);
+  if (!menu) SeekPanel.select(items[sel]);
   renderFoot();
 }
 
@@ -351,14 +433,15 @@ function renderFoot() {
   const msg = bad || busy || (prompt ? tr('Password for {0}', prompt.title) : '');
   statusEl.className = bad ? 'err' : '';
   statusEl.textContent = msg || (menu ? tr('Actions for {0}', menu.item.title) : '');
-  const it = items[sel];
-  const v = tr(busy ? '' : prompt ? 'Join' : menu ? 'Run' : it ? verb(it) : '');
+  const it = talk ? talk.item : items[sel];
+  const v = tr(talk && !menu && !busy ? sendVerb() : busy ? '' : prompt ? 'Join' : menu ? 'Run' : it ? verb(it) : '');
   doBtn.hidden = !v;
   if (doBtn._v !== v) { doBtn._v = v; doBtn.innerHTML = `${v} <kbd>↵</kbd>`; }
   moreBtn.hidden = !!busy || (!menu && !prompt && !canMenu(it));
   const more = prompt ? tr(input.type === 'password' ? 'Show password' : 'Hide password') : menu ? `${tr('Back')} <kbd>Esc</kbd>` : `${tr('Actions')} <kbd>Ctrl</kbd><kbd>K</kbd>`;
   if (moreBtn._v !== more) { moreBtn._v = more; moreBtn.innerHTML = more; }
-  foot.hidden = !(msg || rows().length);
+  if (talk && !menu && !msg) statusEl.textContent = talkTo();
+  foot.hidden = !(msg || talk || rows().length);
 }
 
 // inline completion like Flow: "va" → "va|LORANT"
@@ -406,16 +489,19 @@ async function run() {
   let first = true; // a new keystroke selects the top hit; a later refresh keeps what the user arrowed to
   const show = (found) => {
     const keep = !first && sel && items[sel]?.path;
-    if (first) list.scrollTop = 0;
+    if (first) { list.scrollTop = 0; whole = false; }
     first = false;
     items = found; menu = null; armed = null;
-    sel = Math.max(0, keep ? found.findIndex((i) => i.path === keep) : 0);
+    sel = Math.max(0, keep || camefrom ? found.findIndex((i) => i.path === (keep || camefrom)) : 0);
+    camefrom = '';
     render();
   };
   const withFiles = q.trim() && !/^(\/|>|g )/i.test(q.trimStart());
   // both at once: apps/calc/commands answer instantly, file hits a few ms later
   const fullP = withFiles ? ask(true) : null;
+  const wait = setTimeout(() => my === seq && box.classList.add('loading'), 180);
   const fast = await ask(false);
+  clearTimeout(wait); if (my === seq) box.classList.remove('loading');
   if (my !== seq) return; // a newer keystroke already answered
   if (!fullP) return show(fast);
   // usually the files are quick too: then render once, so the list doesn't shrink and regrow on every keystroke
@@ -432,9 +518,29 @@ async function run() {
   show(late);
 }
 
+/** The row slides away before it's gone from the list, and those below it close the gap. */
+async function leave(item) {
+  if (menu) closeMenu();
+  const el = domRows[items.findIndex((i) => i.path === item.path)];
+  if (!el || SeekMotion.still()) return;
+  glider.style.opacity = '0';
+  const a = el.animate([{}, { transform: 'translateX(-36px) scale(.97)', opacity: 0 }], { duration: 150, easing: 'cubic-bezier(.4,0,1,1)', fill: 'forwards' });
+  setTimeout(() => a.cancel(), 600); // if it stays on the list after all
+  await a.finished.catch(() => {});
+}
+/** Enter feels like a press: light from the icon, which springs back. */
+function tap(i) {
+  const row = domRows[i], ic = row?.firstElementChild;
+  if (!ic || SeekMotion.still()) return;
+  const r = ic.getBoundingClientRect(), css = getComputedStyle(document.documentElement);
+  bloom(row, { clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 });
+  ic.animate([{ transform: 'scale(.78)' }, {}], { duration: parseFloat(css.getPropertyValue('--bounce-t')), easing: css.getPropertyValue('--bounce') });
+}
+
 async function act(item, action, q = input.value) {
   if (busy) return;
   error = ''; armed = null;
+  if (action === 'web') { action = 'open'; item = { ...item, kind: 'url' }; }
   const wifi = action !== 'password' && action !== 'copy' && (item.kind === 'wifi' || item.path === 'wifi-on' || item.path === 'wifi-off');
   if (wifi) {
     busy = { open: item.kind === 'wifi' ? tr('Connecting to {0}…', item.title) : tr('One moment…'), join: tr('Connecting to {0}…', item.title), disconnect: tr('Disconnecting…'), forget: tr('Forgetting…') }[action];
@@ -450,26 +556,42 @@ async function act(item, action, q = input.value) {
   // these leave the bar open and change the list
   if (wifi && !prompt) await refresh();
   else if (!failed && (action === 'trash' || action === 'delete')) { // the file index hears about it a moment later
+    await leave(item);
     items = items.filter((i) => i.path !== item.path);
     sel = Math.min(sel, Math.max(0, items.length - 1)); menu = null;
     render();
+    if (inStorage()) await refresh();
   }
-  else if (!failed && ['pin', 'unpin', 'forget', 'unsuggest'].includes(action)) await run();
+  else if (!failed && ['pin', 'unpin', 'forget', 'unsuggest'].includes(action)) { if (action === 'forget' || action === 'unsuggest') await leave(item); await run(); }
+  else if (!failed && action === 'stop' && item.kind === 'chat') { menu = null; if (talk) await peek(); else { render(); await refresh(); } }
+  else if (!failed && item.kind === 'convert') pick(item.path.slice(item.path.indexOf('|') + 1));
+  else if (!failed && item.kind === 'newtimer') { input.value = '/timer '; await run(); }
+  else if (!failed && item.kind === 'place') { input.value = '/weather '; await run(); }
+  else if (!failed && (['bin', 'timer', 'stop'].includes(item.kind) || /^(storage-scan:|weather-[cf]$)/.test(item.path))) { if (item.kind === 'bin' || item.kind === 'timer') await leave(item); await refresh(); }
   error = failed;
   renderFoot(); fit();
 }
 
 // ask the same question again without moving the selection
 async function refresh() {
+  if (opening === seq) return; // a chat is on its way; a newer answer here would drop it
   const my = ++seq;
   const found = await invoke('search', { q: input.value, files: false, seq: my }).catch(() => null);
   if (!found || my !== seq || menu || prompt || armed) return;
-  const at = found.findIndex((i) => i.path === items[sel]?.path);
+  // the biggest comes up while a drive is read: the first row stays selected until the user moves
+  const at = sel === 0 && SeekPanel.page()?.scanning ? 0 : found.findIndex((i) => i.path === items[sel]?.path);
   items = found; sel = Math.max(0, at);
   render();
 }
-// networks come and go, and a scan takes a few seconds to fill the list
-setInterval(() => { if (/^\s*\/wifi\b/i.test(input.value) && !menu && !prompt && !busy && !armed && document.hasFocus()) refresh(); }, 2500);
+// networks come and go, a timer counts down, a drive's sizes come in while it's read
+let ticks = 0;
+setInterval(() => {
+  if (menu || prompt || busy || armed || !document.hasFocus()) return;
+  ticks++;
+  if (talk) { const s = SeekTalk.page(); if (!s?.issue && ticks % (s?.state === 'work' ? 2 : 6) === 0) peek(); return; }
+  const cmd = input.value.trimStart().toLowerCase();
+  if (SeekPanel.page()?.scanning || box.classList.contains('running') || (/^\/timer\s*$/.test(cmd) && ticks % 2 === 0) || (items.some((i) => i.data?.live === true) && /^(\/ai\s*)?$/.test(cmd) && ticks % 3 === 0) || (/^\/wifi\b/.test(cmd) && ticks % 5 === 0)) refresh();
+}, 500);
 
 // the search box becomes the password box
 function askPassword(it) {
@@ -493,9 +615,15 @@ function activate(i, e = {}) {
   const it = items[i];
   if (!it || it.kind === 'info') return;
   sel = i;
-  if (it.kind === 'hint') { input.value = it.path; input.focus(); return run(); }
+  if (it.kind === 'chat' || it.kind === 'issue') return e.ctrlKey && it.kind === 'chat' ? act(it, 'folder') : openTalk(it);
+  if (it.kind === 'ask') return it.data.text ? send(it) : openMenu();
+  if (it.kind === 'hint' || it.kind === 'repo') { input.value = it.path; input.focus(); return run(); }
+  if (it.kind === 'source') return pick(it.path);
   if (e.ctrlKey && FILES.includes(it.kind)) return act(it, e.shiftKey ? 'admin' : 'folder');
   if (e.shiftKey) return openMenu();
+  if (it.kind === 'day') return act(it, 'copy');
+  if (inStorage() && it.kind === 'dir') return enter(it.path);
+  if (inStorage() && it.kind === 'file') return openMenu(); // opening a 40 GB disk image by accident helps nobody
   if (it.kind === 'wifi') {
     if (!joinable(it)) return openMenu();
     if (it.icon.includes('secure') && !it.icon.includes('saved')) return askPassword(it);
@@ -504,10 +632,10 @@ function activate(i, e = {}) {
   act(it, 'open');
 }
 
-const canMenu = (it) => !!it && it.kind !== 'info' && it.kind !== 'hint';
+const canMenu = (it) => !!it && !['info', 'hint', 'day', 'place', 'timer', 'newtimer', 'bin', 'repo', 'source', 'convert', 'stop'].includes(it.kind);
 function closeMenu() { menu = null; armed = null; render(); }
 function openMenu() {
-  const it = items[sel];
+  const it = talk ? talk.item : items[sel];
   if (!canMenu(it)) return;
   menu = { item: it, acts: actionsFor(it), sel: 0 };
   armed = null;
@@ -527,6 +655,11 @@ function doAct(i) {
       if (menu === m && armed === a) render();
     });
   }
+  if (a.id === 'talk') { const it = menu.item; menu = null; return openTalk(it); }
+  if (a.id === 'hand') return send(menu.item, `hand:${menu.item.path}`);
+  if (a.id === 'pick') return choose(a);
+  if (a.id === 'convert') return pick(menu.item.path);
+  if (a.id === 'ai') { input.value = `/ai ${menu.item.path}`; input.focus(); return run(); }
   if (a.id === 'uninstall' && !a.ask) return; // still looking it up
   if (menu.item.kind === 'wifi' && a.id === 'open') { const it = menu.item; menu = null; sel = Math.max(0, items.indexOf(it)); return activate(sel); }
   act(menu.item, a.id);
@@ -537,12 +670,134 @@ function move(d) {
   if (!n) return;
   setCur((cur() + d + n) % n);
   armed = null;
-  paintSel();
+  if (cur() >= domRows.length) { whole = true; render(); } else paintSel();
   scrollToSel();
 }
 
+// ---------- a chat or an issue: the search box writes to it ----------
+/** What Enter does there. */
+function sendVerb() {
+  const p = SeekTalk.page();
+  if (!p) return '';
+  if (p.issue) return p.desk?.who ? 'Give it to an agent' : '';
+  return input.value.trim() ? 'Send' : '';
+}
+/** Who gets it, for the footer. */
+function talkTo() {
+  const p = SeekTalk.page(), w = p?.desk?.who;
+  if (!p?.issue) return '';
+  if (!w) return tr('No AI agent is installed');
+  const dir = (talk.dir || (p.found && p.desk.dirs[0]) || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop();
+  return dir ? tr('{0} in {1}', w.name === w.tool ? w.name : `${w.name} (${w.tool})`, dir) : tr('No copy of it on this PC: choose a folder with Ctrl+K');
+}
+let opening = 0;
+async function openTalk(it) {
+  const my = opening = ++seq; // drop answers still on their way
+  error = '';
+  const stay = !!talk, back = talk ? talk.back : { q: input.value, path: it.path };
+  const wait = setTimeout(() => box.classList.add('loading'), 120);
+  const p = await invoke('page', { path: it.path }).catch((e) => { error = String(e); return null; });
+  clearTimeout(wait); box.classList.remove('loading');
+  if (my !== seq) return;
+  opening = 0;
+  if (!p) { renderFoot(); return fit(); }
+  SeekTalk.close();
+  talk = { path: it.path, back, item: { ...it, kind: p.issue ? 'issue' : 'chat', title: p.title }, dir: '' };
+  if (!stay) input.value = ''; // what's typed in a chat meanwhile is the next message
+  items = []; menu = null; armed = null; sel = 0;
+  input.placeholder = p.issue ? tr('Anything to add for the agent? Enter gives it the issue') : tr('Answer…');
+  drawTalk(p);
+  render();
+}
+function drawTalk(p) {
+  talk.item.data = { desk: p.desk, live: p.state === 'work' ? true : null, mine: p.mine, about: p.about };
+  if (talk.dir) p.desk.dirs = [talk.dir, ...p.desk.dirs.filter((d) => d !== talk.dir)];
+  talk.item.icon = p.icon;
+  SeekTalk.show(p, SeekLogos.of(p.icon) || (p.icon ? realIcon(iconUrl(p.icon), 'chat') : svg('chat')));
+}
+/** What's new on the open page. */
+async function peek() {
+  const at = talk;
+  const p = await invoke('page', { path: at.path }).catch(() => null);
+  if (!p || talk !== at || menu) return;
+  drawTalk(p); renderFoot(); render();
+}
+function endTalk() {
+  if (!talk) return null;
+  const back = talk.back;
+  talk = null; SeekTalk.close();
+  input.placeholder = tr(PLACEHOLDER);
+  return back;
+}
+function leaveTalk() {
+  const back = endTalk();
+  input.value = back.q; camefrom = back.path;
+  return run();
+}
+/** To a new chat, a reply, an issue for an agent, or a chat for another one. */
+async function send(it, to) {
+  if (busy) return;
+  const p = SeekTalk.page(), d = it.data?.desk;
+  const text = it.kind === 'ask' ? it.data.text : input.value.trim();
+  const dir = it.kind === 'ask' ? it.path : it.kind === 'issue' ? talk?.dir || (p?.found ? d?.dirs[0] : '') : '';
+  if (it.kind === 'issue' && !dir) return openMenu();
+  if (it.kind === 'chat' && !to && !text) return;
+  const at = talk, typed = input.value;
+  menu = null; error = ''; busy = tr('Sending…');
+  if (at) input.value = '';
+  renderFoot();
+  const path = await invoke('ask', { text, to: to ?? (it.kind === 'ask' ? '' : it.path), dir: dir || '', clip: it.data?.clip || '' }).catch((e) => { error = String(e); return ''; });
+  busy = '';
+  if (talk !== at || (!at && input.value !== typed)) return renderFoot(); // they went on to something else; it's under "Working now"
+  if (!path && at && !input.value) input.value = typed;
+  if (!path) { const e = error; render(); error = e; renderFoot(); return fit(); }
+  await openTalk({ kind: 'chat', path, title: text });
+}
+/** Someone or something picked in the actions: it stays picked. */
+async function choose(a) {
+  const it = menu.item;
+  if (a.q.dir && talk) { talk.dir = a.q.dir; }
+  else await invoke('act', { item: { ...it, data: null }, action: 'pick', q: JSON.stringify(a.q) }).catch((e) => { error = String(e); });
+  menu = null; armed = null;
+  if (it.kind === 'dir' && !error) { input.value = '/ai '; input.focus(); }
+  if (talk) { await peek(); render(); } else await run();
+}
+SeekTalk.el.addEventListener('mousedown', (e) => { if (e.target.closest('button')) e.preventDefault(); });
+for (const on of ['click', 'auxclick']) SeekTalk.el.addEventListener(on, (e) => {
+  const a = e.target.closest('a'), b = e.target.closest('button');
+  if (a) { e.preventDefault(); const url = a.getAttribute('href'); if (/^https?:/.test(url)) act({ kind: 'url', title: url, sub: '', path: url, score: 0 }, 'open', ''); }
+  else if (b?.dataset.open) { SeekTalk.open(b.dataset.open); fit(); }
+  else if (b?.dataset.run) openTalk({ kind: 'chat', path: b.dataset.run, title: '' });
+});
+listen('agent', () => { if (talk) peek(); else if (!menu && !prompt && (!input.value.trim() || /^\/ai\s*$/i.test(input.value))) refresh(); });
+
+// ---------- /storage: the search text is the folder ----------
+let camefrom = '';
+const sepOf = (p) => (p.includes('\\') ? '\\' : '/');
+function enter(path) {
+  input.value = `/storage ${path}${path.endsWith(sepOf(path)) ? '' : sepOf(path)}`;
+  input.focus(); input.setSelectionRange(input.value.length, input.value.length); input.scrollLeft = input.scrollWidth;
+  return run();
+}
+function up() {
+  const at = SeekPanel.page()?.path;
+  if (!at) return;
+  const s = sepOf(at), bare = at.endsWith(s) ? at.slice(0, -1) : at, cut = bare.lastIndexOf(s);
+  camefrom = at;
+  if (cut < 0) { input.value = '/storage '; return run(); }
+  return enter(bare.slice(0, cut + 1));
+}
+
+// ---------- /convert: one file, and what it can become ----------
+function pick(path) {
+  input.value = `/convert ${path} `;
+  input.focus(); input.setSelectionRange(input.value.length, input.value.length); input.scrollLeft = input.scrollWidth;
+  return run();
+}
+listen('converted', async () => { if (box.classList.contains('running')) { sel = 0; await refresh(); } });
+
 const PLACEHOLDER = input.placeholder;
-input.addEventListener('input', () => { if (prompt) { error = ''; renderFoot(); } else run(); });
+input.addEventListener('input', () => { if (prompt || talk) { error = ''; renderFoot(); } else run(); });
 
 document.addEventListener('keydown', (e) => {
   const k = e.key;
@@ -551,9 +806,17 @@ document.addEventListener('keydown', (e) => {
     if (k === 'Escape' && !busy) { e.preventDefault(); endPrompt(); run(); }
     return;
   }
+  if (talk && !menu) { // the arrows read, the rest writes
+    const by = { ArrowDown: 60, ArrowUp: -60, PageDown: 300, PageUp: -300 }[k];
+    if (by) { e.preventDefault(); return SeekTalk.scroll(by); }
+    if (k === 'Enter') { e.preventDefault(); return e.ctrlKey ? undefined : send(talk.item); }
+    if (k === 'Tab' || e.altKey) return e.preventDefault();
+    if (!(k === 'Escape' || (e.ctrlKey && k.toLowerCase() === 'k'))) return;
+  }
   if (k === 'Escape') {
     e.preventDefault();
     if (menu) closeMenu();
+    else if (talk) leaveTalk();
     else if (input.value) { input.value = ''; run(); }
     else invoke('hide');
   } else if (k === 'ArrowDown') { e.preventDefault(); move(1); }
@@ -568,13 +831,17 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     const it = items[sel];
     if (!menu && it?.kind === 'hint') { input.value = it.path; run(); }
+    else if (!menu && it?.kind === 'source') pick(it.path);
+    else if (!menu && inStorage() && it?.kind === 'dir') enter(it.path);
     else move(e.shiftKey ? -1 : 1);
   } else if (e.altKey && /^[1-9]$/.test(k)) {
     e.preventDefault();
     const i = +k - 1;
+    tap(i);
     if (menu) doAct(i); else activate(i, {});
   } else if (k === 'Enter') {
     e.preventDefault();
+    tap(cur());
     if (menu) doAct(menu.sel);
     else if (e.shiftKey && !e.ctrlKey) openMenu();
     else activate(sel, e);
@@ -583,6 +850,8 @@ document.addEventListener('keydown', (e) => {
     if (!menu) openMenu();
     const i = menu ? menu.acts.findIndex((a) => a.id === id) : -1;
     if (i >= 0) { e.preventDefault(); if (armed !== menu.acts[i]) doAct(i); scrollToSel(); }
+  } else if (inStorage() && !menu && (k === 'ArrowLeft' || (k === 'ArrowRight' && items[sel]?.kind === 'dir')) && !e.shiftKey && !e.ctrlKey && input.selectionStart === input.value.length) {
+    e.preventDefault(); if (k === 'ArrowLeft') up(); else enter(items[sel].path);
   } else if (k === 'ArrowRight' && !menu && items.length && input.selectionStart === input.value.length) {
     e.preventDefault(); openMenu();
   } else if (k === 'ArrowLeft' && menu) {
@@ -624,7 +893,7 @@ list.addEventListener('click', (e) => { if (dragging) { e.stopPropagation(); e.p
 // in: files dropped on the bar become results, one file straight with its actions
 window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(async ({ payload: d }) => {
   box.classList.toggle('drop', !dragging && !prompt && (d.type === 'enter' || d.type === 'over'));
-  if (d.type !== 'drop' || dragging || prompt || busy || !d.paths.length) return;
+  if (d.type !== 'drop' || dragging || prompt || talk || busy || !d.paths.length) return;
   const found = await invoke('dropped', { paths: d.paths });
   ++seq; // drop answers still on their way
   input.value = ''; items = found; sel = 0; menu = null; armed = null; error = '';
@@ -633,7 +902,7 @@ window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(async ({ payload: d
 
 // clicks in the footer; mousedown is stopped so the search box keeps the focus
 foot.addEventListener('mousedown', (e) => { e.preventDefault(); const b = e.target.closest('button'); if (b) bloom(b, e); });
-doBtn.addEventListener('click', () => (prompt ? join() : menu ? doAct(menu.sel) : activate(sel)));
+doBtn.addEventListener('click', () => (prompt ? join() : menu ? doAct(menu.sel) : talk ? send(talk.item) : activate(sel)));
 moreBtn.addEventListener('click', () => {
   if (prompt) { input.type = input.type === 'password' ? 'text' : 'password'; renderFoot(); }
   else if (menu) closeMenu();
@@ -642,7 +911,7 @@ moreBtn.addEventListener('click', () => {
 
 // every summon starts with pins and suggestions (loaded on hide too, so the old query never flashes)
 function reset() {
-  endPrompt();
+  endPrompt(); endTalk();
   input.value = '';
   menu = null; armed = null;
   return run();
@@ -669,7 +938,7 @@ listen('shown', async () => {
 
 // theme, shape and size from Settings, live
 let look = null;
-const paint = (l) => { look = l; SeekThemes.apply(l, invoke); fit(true); };
+const paint = (l) => { look = l; SeekThemes.apply(l, invoke); render(); fit(true); };
 invoke('look_get').then(paint).catch(() => {});
 listen('look', (e) => paint(e.payload));
 SeekThemes.follow(() => look, invoke);
