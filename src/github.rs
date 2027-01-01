@@ -53,7 +53,8 @@ fn api(path: &str) -> Result<Value, String> {
         }
         ureq::Error::StatusCode(403 | 429) => t("GitHub wants a break: too many questions in a short time").into(),
         ureq::Error::StatusCode(404 | 422) => t("GitHub has nothing there, or it's private").into(),
-        e => e.to_string(),
+        ureq::Error::StatusCode(n) => format!("GitHub: {n}"),
+        _ => t("No answer from GitHub. Is the internet on?").into(),
     })?;
     let v: Value = r.body_mut().with_config().limit(20 << 20).read_to_string().map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))?;
     let mut seen = SEEN.lock().unwrap();
@@ -114,11 +115,13 @@ fn has(i: &Item, words: &[String]) -> bool {
 
 pub fn items(q: &str, max: usize) -> Vec<Item> {
     let (first, rest) = q.split_once(' ').unwrap_or((q, ""));
-    let name = first.trim_start_matches("https://github.com/").trim_matches('/');
+    let name = first.trim_start_matches("https://").trim_start_matches("www.").trim_start_matches("github.com/").trim_matches('/');
     let words = |s: &str| s.to_lowercase().split_whitespace().map(str::to_string).collect::<Vec<_>>();
     let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c));
-    if let Some((url, _)) = place(first).map(|_| (first, ())) {
-        return vec![item("issue", url, "", url, 0)];
+    let link = format!("https://{}", first.trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www."));
+    if let Some((repo, n)) = place(&link) {
+        let (pr, url) = (link.contains("/pull/"), link.split(['?', '#']).next().unwrap_or_default().split('/').take(7).collect::<Vec<_>>().join("/"));
+        return vec![Item { data: json!({ "state": "open", "pr": pr }), ..item("issue", format!("{repo} #{n}"), t("Read it here"), url, 0) }];
     }
     if name.split('/').count() == 2 && name.split('/').all(ok) {
         // typed letter by letter: only asked once there's a space, or it's one of theirs
@@ -128,8 +131,8 @@ pub fn items(q: &str, max: usize) -> Vec<Item> {
         return vec![Item { ..item("repo", name, t("Show its issues and pull requests"), format!("/github {name} "), 0) }];
     }
     if token().is_none() {
-        let (title, sub) = if crate::chats::on_path("gh").is_some() { ("Sign in to see your own projects", "Run this in a terminal: gh auth login") } else { ("To see your own projects, install the GitHub CLI", "From cli.github.com, then run: gh auth login") };
-        return vec![item("info", t(title), t(sub), "", 0), item("hint", t("Look at any public project"), t("Like: /github tauri-apps/tauri"), "/github tauri-apps/tauri ", 0)];
+        let first = if crate::chats::on_path("gh").is_some() { item("shell", t("Sign in to see your own projects"), t("Opens a terminal and runs: gh auth login"), "gh auth login", 0) } else { item("url", t("To see your own projects, install the GitHub CLI"), t("From cli.github.com, then run: gh auth login"), "https://cli.github.com", 0) };
+        return vec![first, item("hint", t("Look at any public project"), t("Like: /github tauri-apps/tauri"), "/github tauri-apps/tauri ", 0)];
     }
     let asks = [("Waiting for your review", "search/issues?per_page=30&sort=updated&q=is:pr+is:open+archived:false+review-requested:@me"), ("Assigned to you", "search/issues?per_page=50&sort=updated&q=is:open+archived:false+assignee:@me"),
         ("In your projects", "search/issues?per_page=100&sort=updated&q=is:open+archived:false+user:@me"), ("You're part of it", "search/issues?per_page=50&sort=updated&q=is:open+archived:false+involves:@me"), ("", "user/repos?per_page=100&sort=pushed")];
@@ -198,6 +201,15 @@ fn read(url: &str) -> Result<(String, Value, Vec<(String, String, String)>), Str
     let one = |v: &Value| (v["user"]["login"].as_str().unwrap_or("ghost").to_string(), ago(&v["created_at"]), clean(v["body"].as_str().unwrap_or_default()));
     let mut said = vec![one(&v)];
     said.extend(c?.as_array().into_iter().flatten().map(one));
+    // a long thread: the latest matter most, and GitHub starts with the oldest
+    let last = v["comments"].as_u64().unwrap_or(0).div_ceil(100);
+    if last > 1 {
+        let end = api(&format!("repos/{repo}/issues/{n}/comments?per_page=100&page={last}"))?;
+        if last > 2 {
+            said.push(("…".into(), String::new(), f("{0} comments in between are only on GitHub", &[&((last - 2) * 100).to_string()])));
+        }
+        said.extend(end.as_array().into_iter().flatten().map(one));
+    }
     Ok((repo, v, said))
 }
 

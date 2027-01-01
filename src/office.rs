@@ -101,6 +101,42 @@ pub fn libre(src: &Path, to: &str, out: &Path, dir: &Path) -> R<()> {
     std::fs::rename(file, out).map_err(|_| "LibreOffice couldn't convert it".into())
 }
 
+/// Word asks "Word will now convert your PDF" in a window nobody sees, even with DisplayAlerts off, and waits forever.
+/// Only this setting of the user's stops it; dropping this puts it back as it was.
+#[cfg(windows)]
+struct NoPdfQuestion(Option<(winreg::RegKey, Option<u32>)>);
+
+#[cfg(windows)]
+impl NoPdfQuestion {
+    const NAME: &str = "DisableConvertPdfWarning";
+
+    fn new() -> Self {
+        use winreg::{enums::*, RegKey};
+        let set = || -> std::io::Result<_> {
+            // "Word.Application.16"
+            let now: String = RegKey::predef(HKEY_CLASSES_ROOT).open_subkey(r"Word.Application\CurVer")?.get_value("")?;
+            let version = now.rsplit('.').next().unwrap_or("16");
+            let key = RegKey::predef(HKEY_CURRENT_USER).create_subkey(format!(r"Software\Microsoft\Office\{version}.0\Word\Options"))?.0;
+            let was = key.get_value(Self::NAME).ok();
+            key.set_value(Self::NAME, &1u32)?;
+            Ok((key, was))
+        };
+        Self(set().ok())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NoPdfQuestion {
+    fn drop(&mut self) {
+        if let Some((key, was)) = &self.0 {
+            let _ = match was {
+                Some(v) => key.set_value(Self::NAME, v),
+                None => key.delete_value(Self::NAME),
+            };
+        }
+    }
+}
+
 /// Word, Excel or PowerPoint does it, in the background. `app`: one of these names.
 #[cfg(windows)]
 pub fn microsoft(app: &'static str, src: &Path, to: &str, out: &Path) -> R<()> {
@@ -108,6 +144,7 @@ pub fn microsoft(app: &'static str, src: &Path, to: &str, out: &Path) -> R<()> {
     // one at a time: two share one PowerPoint, and the first to finish would close it
     let lock = std::fs::File::create(std::env::temp_dir().join("seek-office.lock")).map_err(|e| e.to_string())?;
     let _ = lock.lock();
+    let _quiet = (app == "Word" && src.to_lowercase().ends_with(".pdf")).then(NoPdfQuestion::new);
     let (tx, rx) = std::sync::mpsc::channel();
     // shortcut: an Office that hangs is left alone after the limit, still running; end it by its process id if that happens
     std::thread::spawn(move || tx.send(com::drive(app, &src, &to, &out).map_err(|e| e.message())));
@@ -126,7 +163,7 @@ pub fn microsoft(_: &'static str, _: &Path, _: &str, _: &Path) -> R<()> {
 #[cfg(windows)]
 mod com {
     use windows::core::{Error, Result, GUID, HSTRING, PCWSTR};
-    use windows::Win32::Foundation::E_FAIL;
+    use windows::Win32::Foundation::{DISP_E_EXCEPTION, E_FAIL};
     use windows::Win32::System::Com::*;
     use windows::Win32::System::Variant::VARIANT;
 
@@ -147,7 +184,7 @@ mod com {
                 let (mut out, mut why) = (VARIANT::default(), EXCEPINFO::default());
                 self.0.Invoke(id, &GUID::zeroed(), 0x409, how, &p, Some(&mut out), Some(&mut why), None).map_err(|e| {
                     let said = String::from_utf16_lossy(&why.bstrDescription);
-                    if said.is_empty() { e } else { Error::new(E_FAIL, said.as_str()) }
+                    if said.is_empty() { if e.code() == DISP_E_EXCEPTION { Error::new(E_FAIL, "The file is damaged, or protected with a password") } else { e } } else { Error::new(E_FAIL, said.as_str()) }
                 })?;
                 Ok(out)
             }
