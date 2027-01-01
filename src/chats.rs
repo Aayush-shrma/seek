@@ -356,7 +356,7 @@ impl Entry {
 
     pub fn json(&self) -> Value {
         match self.kind {
-            "ai" => json!({ "k": "ai", "html": crate::agents::html(&self.text) }),
+            "ai" => json!({ "k": "ai", "text": self.text, "html": crate::agents::html(&self.text) }),
             k => json!({ "k": k, "text": cut(&self.text, 6000) }),
         }
     }

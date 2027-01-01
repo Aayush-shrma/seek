@@ -3,6 +3,7 @@ const { Value, bloom } = window.SeekMotion;
 const { listen } = window.__TAURI__.event;
 
 const input = document.getElementById('q');
+const pw = document.getElementById('pw'); // in its place while a password is asked for
 const list = document.getElementById('list');
 const glider = document.getElementById('glider');
 const statusEl = document.getElementById('status');
@@ -92,7 +93,7 @@ function glyphFor(p) {
   return 'file';
 }
 
-const COMMANDS = { '/img ': 'image', '/pdf ': 'pdf', '/word ': 'text', '/excel ': 'table', '/ppt ': 'slides', '/text ': 'text', '/find ': 'search', '/convert ': 'swap', '/clip ': 'clip', '/emoji ': 'emoji', '/wifi ': 'wifi', '/ai ': 'chat', '/github ': 'github', '/lost ': 'back', '/storage ': 'disk', '/weather ': 'sun', '/timer ': 'clock', '> ': 'shell', 'g ': 'web' };
+const COMMANDS = { '/img ': 'image', '/pdf ': 'pdf', '/word ': 'text', '/excel ': 'table', '/ppt ': 'slides', '/text ': 'text', '/find ': 'search', '/convert ': 'swap', '/clip ': 'clip', '/emoji ': 'emoji', '/wifi ': 'wifi', '/ai ': 'chat', '/chats ': 'search', '/github ': 'github', '/lost ': 'back', '/storage ': 'disk', '/weather ': 'sun', '/timer ': 'clock', '> ': 'shell', 'g ': 'web' };
 const SYS = { 'wifi-on': 'wifi', 'wifi-off': 'nowifi', 'wifi-settings': 'props', 'location-settings': 'props', 'weather-c': 'sun', 'weather-f': 'sun', settings: 'props', ossettings: 'props' };
 // bars by signal strength, a lock if it needs a password
 function wifiIcon(state) {
@@ -129,7 +130,7 @@ function iconFor(it) {
     case 'issue': return SeekTalk.mark(it.data || {});
     case 'repo': return svg('folder');
     case 'ask': case 'chat': return SeekLogos.of(it.icon) || (it.icon ? realIcon(iconUrl(it.icon), 'chat') : svg('chat'));
-    case 'info': return svg('info');
+    case 'info': return it.data?.wait ? '<i class="spin"></i>' : svg('info');
     case 'clip': return svg('clip');
     case 'snip': return svg('text');
     case 'emoji': return `<span class="emo">${esc(p)}</span>`;
@@ -141,7 +142,7 @@ function iconFor(it) {
 // ---------- text helpers ----------
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 function highlight(title) {
-  const terms = input.value.replace(/^\/(img|pdf|word|excel|ppt|text|find|clip|emoji|wifi|lost|weather|timer|storage|ai|github|gh|convert)\b/i, '').replace(/^.*[\\/]/, '').replace(/ (to|a|en|as|into) \S*$/i, '').toLowerCase().split(/\s+/).filter((t) => t.length > 0);
+  const terms = input.value.replace(/^\/(img|pdf|word|excel|ppt|text|find|clip|emoji|wifi|lost|weather|timer|storage|ai|chats|github|gh|convert)\b/i, '').replace(/^.*[\\/]/, '').replace(/ (to|a|en|as|into) \S*$/i, '').toLowerCase().split(/\s+/).filter((t) => t.length > 0);
   let out = '', i = 0;
   const low = title.toLowerCase();
   while (i < title.length) {
@@ -161,7 +162,7 @@ function verb(it) {
   if (PASTES.includes(it.kind)) return info.os === 'windows' ? 'Paste' : 'Copy';
   if (it.kind === 'wifi') return joinable(it) ? 'Connect' : 'Options';
   if (inStorage() && it.kind === 'file') return 'Options';
-  return { calc: 'Copy', day: 'Copy', shell: 'Run', sys: 'Run', place: 'Choose', newtimer: 'Start', timer: 'Stop', chat: 'Open', issue: 'Read', repo: 'Choose', ask: it.data?.text ? 'Send' : 'Choose who', bin: 'Put back', source: 'Choose', convert: 'Convert', stop: 'Stop', hint: 'Choose', web: 'Search', info: '' }[it.kind] ?? 'Open';
+  return { calc: 'Copy', day: 'Copy', shell: 'Run', sys: 'Run', place: 'Choose', newtimer: 'Start', timer: 'Stop', chat: 'Open', issue: 'Read', repo: 'Choose', ask: it.data?.text ? 'Send' : 'Options', bin: 'Put back', source: 'Choose', convert: 'Convert', stop: 'Stop', hint: 'Choose', web: 'Search', info: '' }[it.kind] ?? 'Open';
 }
 /** The folder /storage shows; its path ends the search text. */
 const inStorage = () => box.classList.contains('storage');
@@ -232,6 +233,7 @@ function agentActions(it, add, A) {
   if (issue) { add('web', 'Open on GitHub', '', null, 'web'); add('copy', 'Copy link', p, null, 'copy'); }
   if (chat) {
     if (it.data?.live === true && it.data.mine === true) add('stop', 'Stop it', 'What it did so far stays', null, 'stop', true);
+    if (talk && answer()) add('answer', 'Copy the answer', '', 'Ctrl+C', 'copy');
     if (d?.who) add('hand', tr('Continue with {0}', d.who.name), 'It gets what was said last and which files were changed', null, 'chat');
     add('folder', 'Open its folder', '', 'Ctrl+Enter', 'folder');
     const t3 = it.icon && !/^https?:/.test(it.icon);
@@ -313,6 +315,7 @@ const PANEL = {
   select: (it) => { const i = menu ? -1 : items.indexOf(it); if (i >= 0 && i !== sel) { sel = i; paintSel(); scrollToSel(); } },
   open: (path) => enter(path),
   up: () => up(),
+  pills: (d) => pills(d, d.dirs[0] || '', true),
 };
 // Six rows are on screen and the list can have a hundred: the rest is drawn when it's scrolled to. Each row costs time
 // on every keystroke, and an icon that Seek has to look up
@@ -430,17 +433,17 @@ function scrollToSel() {
 // what Enter and Ctrl+K do right now, or what went wrong
 function renderFoot() {
   const bad = !busy && tr(error || info.hotkeyError || '');
-  const msg = bad || busy || (prompt ? tr('Password for {0}', prompt.title) : '');
+  const sure = armed && talk && armed === talk.item ? tr('Press Enter again to give it to {0}', talk.item.data?.desk?.who?.name) : '';
+  const msg = bad || busy || sure || (prompt ? tr('Password for {0}', prompt.title) : '');
   statusEl.className = bad ? 'err' : '';
-  statusEl.textContent = msg || (menu ? tr('Actions for {0}', menu.item.title) : '');
+  statusEl.textContent = msg || (menu ? menu.group ? '' : tr('Actions for {0}', menu.item.title) : '');
   const it = talk ? talk.item : items[sel];
-  const v = tr(talk && !menu && !busy ? sendVerb() : busy ? '' : prompt ? 'Join' : menu ? 'Run' : it ? verb(it) : '');
+  const v = tr(talk && !menu && !busy ? sendVerb() : busy ? '' : prompt ? 'Join' : menu ? (menu.acts[menu.sel]?.id === 'pick' ? 'Choose' : 'Run') : it ? verb(it) : '');
   doBtn.hidden = !v;
   if (doBtn._v !== v) { doBtn._v = v; doBtn.innerHTML = `${v} <kbd>↵</kbd>`; }
   moreBtn.hidden = !!busy || (!menu && !prompt && !canMenu(it));
-  const more = prompt ? tr(input.type === 'password' ? 'Show password' : 'Hide password') : menu ? `${tr('Back')} <kbd>Esc</kbd>` : `${tr('Actions')} <kbd>Ctrl</kbd><kbd>K</kbd>`;
+  const more = prompt ? tr(pw.type === 'password' ? 'Show password' : 'Hide password') : menu ? `${tr('Back')} <kbd>Esc</kbd>` : `${tr('Actions')} <kbd>Ctrl</kbd><kbd>K</kbd>`;
   if (moreBtn._v !== more) { moreBtn._v = more; moreBtn.innerHTML = more; }
-  if (talk && !menu && !msg) statusEl.textContent = talkTo();
   foot.hidden = !(msg || talk || rows().length);
 }
 
@@ -450,9 +453,33 @@ function completion() {
   if (prompt || menu || !q || !it || !['app', 'file', 'dir'].includes(it.kind)) return '';
   return it.title.toLowerCase().startsWith(q.toLowerCase()) ? it.title.slice(q.length) : '';
 }
+// what to type after a command, as long as nothing is
+const ASKS = { '/ai': 'what should it do?', '/chats': 'words from a chat', '/github': 'words, or owner/project', '/convert': "a file's name", '/lost': "a file's name", '/weather': 'a city', '/timer': '10m tea', '/find': 'words in a file', '/img': 'words in an image', '/pdf': 'words in a PDF', '/emoji': 'what it shows', '/clip': 'words you copied' };
 function renderGhost() {
-  const rest = completion();
-  ghost.innerHTML = rest ? `${esc(input.value)}<span>${esc(rest)}</span>` : '';
+  const rest = completion(), bare = input.value.trimEnd().toLowerCase();
+  const ask = !menu && !prompt && !talk && input.value.length === bare.length + 1 && Object.hasOwn(ASKS, bare) ? (bare === '/ai' && drafts['/ai'] ? `${drafts['/ai'].replace(/\s+/g, ' ')}  ⇥` : tr(ASKS[bare])) : '';
+  ghost.innerHTML = rest || ask ? `${esc(input.value)}<span>${esc(rest || ask)}</span>` : '';
+  grow();
+}
+
+// ---------- writing to an agent: the search box takes more than one line ----------
+const AI = /^\s*\/ai\s+/i;
+const composing = () => !prompt && (!!talk || AI.test(input.value));
+/** What was written and not sent, by chat; for a new one under '/ai'. */
+const drafts = {};
+function keep() {
+  if (talk) drafts[talk.path] = input.value;
+  else if (composing() && input.value.replace(AI, '').trim()) drafts['/ai'] = input.value.replace(AI, '').trim();
+}
+const bar = input.closest('.bar');
+function grow() {
+  const on = composing();
+  box.classList.toggle('compose', on);
+  bar.style.height = '';
+  if (!on) return;
+  const h = Math.min(input.scrollHeight, 52 + 24 * 5);
+  if (h > 52) bar.style.height = `${h}px`;
+  input.style.overflowY = input.scrollHeight > h ? 'auto' : '';
 }
 
 const tall = new Value(52);  // height of the glass
@@ -480,6 +507,28 @@ function fit(now = false) {
 }
 
 // ---------- behaviour ----------
+const commandOf = (q) => (/^\s*(\/[a-z]+)\s/i.exec(q)?.[1] || '').toLowerCase();
+let shownFor = ''; // the command the rows on screen belong to
+// the steps that led here, for Esc: what was typed before (`q`), the row chosen there (`path`), and what it became (`to`)
+let trail = [];
+/** Typing or going up leaves the steps that no longer lead here. */
+const prune = () => { trail = trail.filter((s) => input.value.startsWith(s.to.trimEnd())); };
+/** One step deeper. */
+function go(q) {
+  prune();
+  if (q.trim() !== input.value.trim() && trail.at(-1)?.to !== q) trail.push({ q: input.value, path: items[sel]?.path, to: q });
+  input.value = q;
+  input.focus(); input.setSelectionRange(q.length, q.length); input.scrollLeft = input.scrollWidth;
+  return run();
+}
+/** One step back, to the row it was taken from. */
+function stepBack() {
+  prune();
+  const s = trail.pop();
+  input.value = s?.q ?? ''; camefrom = s?.path || '';
+  return run();
+}
+
 async function run() {
   const my = ++seq;
   const q = input.value;
@@ -490,7 +539,7 @@ async function run() {
   const show = (found) => {
     const keep = !first && sel && items[sel]?.path;
     if (first) { list.scrollTop = 0; whole = false; }
-    first = false;
+    first = false; shownFor = commandOf(q);
     items = found; menu = null; armed = null;
     sel = Math.max(0, keep || camefrom ? found.findIndex((i) => i.path === (keep || camefrom)) : 0);
     camefrom = '';
@@ -499,7 +548,15 @@ async function run() {
   const withFiles = q.trim() && !/^(\/|>|g )/i.test(q.trimStart());
   // both at once: apps/calc/commands answer instantly, file hits a few ms later
   const fullP = withFiles ? ask(true) : null;
-  const wait = setTimeout(() => my === seq && box.classList.add('loading'), 180);
+  const wait = setTimeout(() => {
+    if (my !== seq) return;
+    box.classList.add('loading');
+    if (commandOf(q) === shownFor) return;
+    // not the rows of something else meanwhile
+    items = [{ kind: 'info', title: tr(/^\/(github|gh)$/.test(commandOf(q)) ? 'Asking GitHub…' : 'One moment…'), sub: '', path: '', data: { wait: true } }];
+    menu = null; armed = null; sel = 0;
+    render();
+  }, 180);
   const fast = await ask(false);
   clearTimeout(wait); if (my === seq) box.classList.remove('loading');
   if (my !== seq) return; // a newer keystroke already answered
@@ -583,6 +640,7 @@ async function refresh() {
   items = found; sel = Math.max(0, at);
   render();
 }
+const converting = () => items.some((i) => i.data?.convert?.state === 'run');
 // networks come and go, a timer counts down, a drive's sizes come in while it's read
 let ticks = 0;
 setInterval(() => {
@@ -590,34 +648,37 @@ setInterval(() => {
   ticks++;
   if (talk) { const s = SeekTalk.page(); if (!s?.issue && ticks % (s?.state === 'work' ? 2 : 6) === 0) peek(); return; }
   const cmd = input.value.trimStart().toLowerCase();
-  if (SeekPanel.page()?.scanning || box.classList.contains('running') || (/^\/timer\s*$/.test(cmd) && ticks % 2 === 0) || (items.some((i) => i.data?.live === true) && /^(\/ai\s*)?$/.test(cmd) && ticks % 3 === 0) || (/^\/wifi\b/.test(cmd) && ticks % 5 === 0)) refresh();
+  if (SeekPanel.page()?.scanning || converting() || (/^\/timer\s*$/.test(cmd) && ticks % 2 === 0) || (items.some((i) => i.data?.live === true) && /^(\/(ai|chats)\s*)?$/.test(cmd) && ticks % 3 === 0) || (/^\/wifi\b/.test(cmd) && ticks % 5 === 0)) refresh();
 }, 500);
 
 // the search box becomes the password box
 function askPassword(it) {
   ++seq; // drop answers still on their way
-  prompt = { ...it, back: input.value };
-  input.value = ''; input.type = 'password'; input.placeholder = tr('Password for {0}', it.title);
+  prompt = { ...it };
+  pw.value = ''; pw.type = 'password'; pw.placeholder = tr('Password for {0}', it.title); pw.setAttribute('aria-label', pw.placeholder);
+  pw.hidden = false; input.hidden = true; pw.focus();
   items = []; menu = null; error = '';
   render();
 }
 function endPrompt() {
   if (!prompt) return false;
-  input.value = prompt.back; input.type = 'text'; input.placeholder = tr(PLACEHOLDER);
+  const had = document.activeElement === pw;
+  pw.value = ''; pw.hidden = true; input.hidden = false;
+  if (had) input.focus();
   prompt = null;
   return true;
 }
 function join() {
-  if (input.value) act(prompt, 'join');
+  if (pw.value) act(prompt, 'join', pw.value);
 }
 
 function activate(i, e = {}) {
   const it = items[i];
-  if (!it || it.kind === 'info') return;
+  if (!it || it.kind === 'info' || commandOf(input.value) !== shownFor) return;
   sel = i;
   if (it.kind === 'chat' || it.kind === 'issue') return e.ctrlKey && it.kind === 'chat' ? act(it, 'folder') : openTalk(it);
   if (it.kind === 'ask') return it.data.text ? send(it) : openMenu();
-  if (it.kind === 'hint' || it.kind === 'repo') { input.value = it.path; input.focus(); return run(); }
+  if (it.kind === 'hint' || it.kind === 'repo') return go(it.path);
   if (it.kind === 'source') return pick(it.path);
   if (e.ctrlKey && FILES.includes(it.kind)) return act(it, e.shiftKey ? 'admin' : 'folder');
   if (e.shiftKey) return openMenu();
@@ -634,10 +695,12 @@ function activate(i, e = {}) {
 
 const canMenu = (it) => !!it && !['info', 'hint', 'day', 'place', 'timer', 'newtimer', 'bin', 'repo', 'source', 'convert', 'stop'].includes(it.kind);
 function closeMenu() { menu = null; armed = null; render(); }
-function openMenu() {
+/** `group`: only that choice, like who does it. */
+function openMenu(group) {
   const it = talk ? talk.item : items[sel];
   if (!canMenu(it)) return;
-  menu = { item: it, acts: actionsFor(it), sel: 0 };
+  const acts = actionsFor(it).filter((a) => !group || a.group === group);
+  menu = { item: it, acts, sel: group ? Math.max(0, acts.findIndex((a) => a.on)) : 0, group };
   armed = null;
   render();
 }
@@ -659,7 +722,8 @@ function doAct(i) {
   if (a.id === 'hand') return send(menu.item, `hand:${menu.item.path}`);
   if (a.id === 'pick') return choose(a);
   if (a.id === 'convert') return pick(menu.item.path);
-  if (a.id === 'ai') { input.value = `/ai ${menu.item.path}`; input.focus(); return run(); }
+  if (a.id === 'ai') return go(`/chats ${menu.item.path}`);
+  if (a.id === 'answer') { closeMenu(); return copyText(answer()); }
   if (a.id === 'uninstall' && !a.ask) return; // still looking it up
   if (menu.item.kind === 'wifi' && a.id === 'open') { const it = menu.item; menu = null; sel = Math.max(0, items.indexOf(it)); return activate(sel); }
   act(menu.item, a.id);
@@ -682,30 +746,53 @@ function sendVerb() {
   if (p.issue) return p.desk?.who ? 'Give it to an agent' : '';
   return input.value.trim() ? 'Send' : '';
 }
-/** Who gets it, for the footer. */
-function talkTo() {
-  const p = SeekTalk.page(), w = p?.desk?.who;
-  if (!p?.issue) return '';
-  if (!w) return tr('No AI agent is installed');
-  const dir = (talk.dir || (p.found && p.desk.dirs[0]) || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop();
-  return dir ? tr('{0} in {1}', w.name === w.tool ? w.name : `${w.name} (${w.tool})`, dir) : tr('No copy of it on this PC: choose a folder with Ctrl+K');
+/** Who gets it, where, and what it may do: each opens its own choice. */
+function pills(d, dir, rights) {
+  if (!d?.who) return esc(tr('No AI agent is installed'));
+  const pill = (group, icon, text, cls = '') => `<button class="pill ${cls}" tabindex="-1" data-pick="${group}"><span class="pi">${icon}</span><span>${esc(text)}</span><svg viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></svg></button>`;
+  const logo = (w) => SeekLogos.of(w.icon) || (w.icon ? realIcon(iconUrl(w.icon), 'chat') : svg('chat'));
+  return pill('Who does it', logo(d.who), d.who.name)
+    + pill('In which folder', svg('folder'), dir ? dir.replace(/[\\/]+$/, '').split(/[\\/]/).pop() : tr('Choose a folder'), dir ? '' : 'need')
+    + (rights && d.who.tool !== 'T3 Code' ? pill('May it run commands?', svg('shield'), tr(d.full ? 'Anything, without asking' : 'Only edit files'), d.full ? 'need' : '') : '');
+}
+for (const el of [SeekTalk.el, document.getElementById('panel')]) {
+  el.addEventListener('mousedown', (e) => { if (e.target.closest('.pill')) e.preventDefault(); }); // the text box keeps the focus
+  el.addEventListener('click', (e) => {
+    const b = e.target.closest('.pill');
+    if (!b || busy) return;
+    const same = menu?.group === b.dataset.pick;
+    if (menu) closeMenu();
+    if (!talk) sel = 0;
+    if (!same) openMenu(b.dataset.pick);
+  });
+}
+/** The last thing the agent said. */
+const answer = () => SeekTalk.page()?.entries.findLast((e) => e.k === 'ai')?.text || '';
+/** Copies and leaves the bar open. */
+async function copyText(text, b) {
+  if (!text) return;
+  await navigator.clipboard.writeText(text).catch(() => act({ kind: 'url', title: '', sub: '', path: text, score: 0 }, 'copy', ''));
+  if (b) { b.textContent = tr('Copied'); setTimeout(() => { b.textContent = tr('Copy'); }, 1200); }
+  else { statusEl.className = ''; statusEl.textContent = tr('Copied'); setTimeout(renderFoot, 1200); }
 }
 let opening = 0;
-async function openTalk(it) {
+/** `was`: the page Esc goes back to, as it was left. `same`: the next message of the chat that's open. */
+async function openTalk(it, was, same) {
   const my = opening = ++seq; // drop answers still on their way
   error = '';
-  const stay = !!talk, back = talk ? talk.back : { q: input.value, path: it.path };
+  const stay = !!talk, back = was ? was.back : !talk ? { q: input.value, path: it.path } : same || talk.path === it.path ? talk.back : { talk };
   const wait = setTimeout(() => box.classList.add('loading'), 120);
   const p = await invoke('page', { path: it.path }).catch((e) => { error = String(e); return null; });
   clearTimeout(wait); box.classList.remove('loading');
   if (my !== seq) return;
   opening = 0;
   if (!p) { renderFoot(); return fit(); }
+  const typed = input.value;
+  if (stay && !same) keep();
   SeekTalk.close();
-  talk = { path: it.path, back, item: { ...it, kind: p.issue ? 'issue' : 'chat', title: p.title }, dir: '' };
-  if (!stay) input.value = ''; // what's typed in a chat meanwhile is the next message
+  talk = { path: it.path, back, item: { ...it, kind: p.issue ? 'issue' : 'chat', title: p.title }, dir: was?.dir || '' };
+  input.value = same ? typed : drafts[it.path] || ''; // what's typed in a chat meanwhile is the next message
   items = []; menu = null; armed = null; sel = 0;
-  input.placeholder = p.issue ? tr('Anything to add for the agent? Enter gives it the issue') : tr('Answer…');
   drawTalk(p);
   render();
 }
@@ -713,7 +800,8 @@ function drawTalk(p) {
   talk.item.data = { desk: p.desk, live: p.state === 'work' ? true : null, mine: p.mine, about: p.about };
   if (talk.dir) p.desk.dirs = [talk.dir, ...p.desk.dirs.filter((d) => d !== talk.dir)];
   talk.item.icon = p.icon;
-  SeekTalk.show(p, SeekLogos.of(p.icon) || (p.icon ? realIcon(iconUrl(p.icon), 'chat') : svg('chat')));
+  input.placeholder = tr(p.issue ? 'Anything to add for the agent?' : p.state === 'work' ? 'Working on it. You can close the bar…' : 'Answer…');
+  SeekTalk.show(p, SeekLogos.of(p.icon) || (p.icon ? realIcon(iconUrl(p.icon), 'chat') : svg('chat')), p.issue ? pills(p.desk, talk.dir || (p.found ? p.desk.dirs[0] : ''), false) : '');
 }
 /** What's new on the open page. */
 async function peek() {
@@ -725,11 +813,14 @@ async function peek() {
 function endTalk() {
   if (!talk) return null;
   const back = talk.back;
+  keep();
   talk = null; SeekTalk.close();
   input.placeholder = tr(PLACEHOLDER);
   return back;
 }
 function leaveTalk() {
+  const was = talk.back.talk;
+  if (was) { talk.back = was.back; return openTalk(was.item, was); } // if it can't be opened any more, the next Esc skips it
   const back = endTalk();
   input.value = back.q; camefrom = back.path;
   return run();
@@ -738,12 +829,16 @@ function leaveTalk() {
 async function send(it, to) {
   if (busy) return;
   const p = SeekTalk.page(), d = it.data?.desk;
-  const text = it.kind === 'ask' ? it.data.text : input.value.trim();
+  // from the box: the row is a moment older than the last letter
+  const text = (talk ? input.value : input.value.replace(AI, '')).trim();
   const dir = it.kind === 'ask' ? it.path : it.kind === 'issue' ? talk?.dir || (p?.found ? d?.dirs[0] : '') : '';
-  if (it.kind === 'issue' && !dir) return openMenu();
+  if (it.kind === 'issue' && !d?.who) return;
+  if (it.kind === 'issue' && !dir) return openMenu('In which folder');
+  // opened with Enter: one more must not start an agent by accident
+  if (it.kind === 'issue' && !text && armed !== talk.item) { armed = talk.item; return renderFoot(); }
   if (it.kind === 'chat' && !to && !text) return;
   const at = talk, typed = input.value;
-  menu = null; error = ''; busy = tr('Sending…');
+  menu = null; armed = null; error = ''; busy = tr('Sending…');
   if (at) input.value = '';
   renderFoot();
   const path = await invoke('ask', { text, to: to ?? (it.kind === 'ask' ? '' : it.path), dir: dir || '', clip: it.data?.clip || '' }).catch((e) => { error = String(e); return ''; });
@@ -751,7 +846,8 @@ async function send(it, to) {
   if (talk !== at || (!at && input.value !== typed)) return renderFoot(); // they went on to something else; it's under "Working now"
   if (!path && at && !input.value) input.value = typed;
   if (!path) { const e = error; render(); error = e; renderFoot(); return fit(); }
-  await openTalk({ kind: 'chat', path, title: text });
+  delete drafts[at ? at.path : '/ai'];
+  await openTalk({ kind: 'chat', path, title: text }, null, it.kind === 'chat' && !to);
 }
 /** Someone or something picked in the actions: it stays picked. */
 async function choose(a) {
@@ -765,72 +861,85 @@ async function choose(a) {
 SeekTalk.el.addEventListener('mousedown', (e) => { if (e.target.closest('button')) e.preventDefault(); });
 for (const on of ['click', 'auxclick']) SeekTalk.el.addEventListener(on, (e) => {
   const a = e.target.closest('a'), b = e.target.closest('button');
-  if (a) { e.preventDefault(); const url = a.getAttribute('href'); if (/^https?:/.test(url)) act({ kind: 'url', title: url, sub: '', path: url, score: 0 }, 'open', ''); }
+  if (b?.dataset.copy) copyText(SeekTalk.textOf(b), b);
+  else if (b?.dataset.stop) act(talk.item, 'stop');
+  else if (a) { e.preventDefault(); const url = a.getAttribute('href'); if (/^https?:/.test(url)) act({ kind: 'url', title: url, sub: '', path: url, score: 0 }, 'open', ''); }
   else if (b?.dataset.open) { SeekTalk.open(b.dataset.open); fit(); }
   else if (b?.dataset.run) openTalk({ kind: 'chat', path: b.dataset.run, title: '' });
 });
-listen('agent', () => { if (talk) peek(); else if (!menu && !prompt && (!input.value.trim() || /^\/ai\s*$/i.test(input.value))) refresh(); });
+listen('agent', () => { if (talk) peek(); else if (!menu && !prompt && (!input.value.trim() || /^\/(ai|chats)\s*$/i.test(input.value))) refresh(); });
 
 // ---------- /storage: the search text is the folder ----------
 let camefrom = '';
 const sepOf = (p) => (p.includes('\\') ? '\\' : '/');
-function enter(path) {
-  input.value = `/storage ${path}${path.endsWith(sepOf(path)) ? '' : sepOf(path)}`;
-  input.focus(); input.setSelectionRange(input.value.length, input.value.length); input.scrollLeft = input.scrollWidth;
-  return run();
-}
+const enter = (path) => go(`/storage ${path}${path.endsWith(sepOf(path)) ? '' : sepOf(path)}`);
 function up() {
   const at = SeekPanel.page()?.path;
   if (!at) return;
   const s = sepOf(at), bare = at.endsWith(s) ? at.slice(0, -1) : at, cut = bare.lastIndexOf(s);
   camefrom = at;
-  if (cut < 0) { input.value = '/storage '; return run(); }
-  return enter(bare.slice(0, cut + 1));
+  input.value = `/storage ${cut < 0 ? '' : bare.slice(0, cut + 1)}`;
+  input.focus(); input.scrollLeft = input.scrollWidth;
+  prune();
+  return run();
 }
 
 // ---------- /convert: one file, and what it can become ----------
-function pick(path) {
-  input.value = `/convert ${path} `;
-  input.focus(); input.setSelectionRange(input.value.length, input.value.length); input.scrollLeft = input.scrollWidth;
-  return run();
-}
-listen('converted', async () => { if (box.classList.contains('running')) { sel = 0; await refresh(); } });
+const pick = (path) => go(`/convert ${path} `);
+listen('converted', async () => { if (converting() && !menu) { if (items[0].kind === 'stop') sel = 0; await refresh(); } });
 
 const PLACEHOLDER = input.placeholder;
-input.addEventListener('input', () => { if (prompt || talk) { error = ''; renderFoot(); } else run(); });
+input.addEventListener('input', () => {   if (!composing() && input.value.includes('\n')) input.value = input.value.replace(/\s*\n\s*/g, ' ');
+  armed = null;
+  if (talk) { error = ''; grow(); renderFoot(); fit(); } else { prune(); run(); }
+});
+pw.addEventListener('input', () => { error = ''; renderFoot(); });
 
 document.addEventListener('keydown', (e) => {
   const k = e.key;
+  if (e.isComposing) return; // Enter picks a word of an input method
+  if (k === 'Enter' && e.repeat) return e.preventDefault(); // held down a little too long
   if (prompt) { // typing a password: only these two mean something else
     if (k === 'Enter') { e.preventDefault(); join(); }
     if (k === 'Escape' && !busy) { e.preventDefault(); endPrompt(); run(); }
     return;
+  }
+  const typing = composing() && (talk || items[sel]?.kind === 'ask') && !menu;
+  if (typing) {
+    if (k === 'Enter' && e.shiftKey && !e.ctrlKey && (talk || input.value.replace(AI, '').trim())) return; // a new line
+    if (k === 'ArrowUp' && input.value.slice(0, input.selectionStart).includes('\n')) return;
+    if (k === 'ArrowDown' && input.value.slice(input.selectionEnd).includes('\n')) return;
+    if (k === 'ArrowRight' && input.value.replace(AI, '').trim()) return;
+    if (k.length === 1 && !e.ctrlKey && !e.altKey && document.activeElement !== input) input.focus(); // after a click into the text
   }
   if (talk && !menu) { // the arrows read, the rest writes
     const by = { ArrowDown: 60, ArrowUp: -60, PageDown: 300, PageUp: -300 }[k];
     if (by) { e.preventDefault(); return SeekTalk.scroll(by); }
     if (k === 'Enter') { e.preventDefault(); return e.ctrlKey ? undefined : send(talk.item); }
     if (k === 'Tab' || e.altKey) return e.preventDefault();
+    if (e.ctrlKey && k.toLowerCase() === 'c' && input.selectionStart === input.selectionEnd && !String(getSelection())) { e.preventDefault(); return copyText(answer()); }
     if (!(k === 'Escape' || (e.ctrlKey && k.toLowerCase() === 'k'))) return;
   }
   if (k === 'Escape') {
     e.preventDefault();
     if (menu) closeMenu();
     else if (talk) leaveTalk();
-    else if (input.value) { input.value = ''; run(); }
+    else if (input.value) stepBack();
     else invoke('hide');
   } else if (k === 'ArrowDown') { e.preventDefault(); move(1); }
   else if (k === 'ArrowUp') { e.preventDefault(); move(-1); }
   else if (k === 'PageDown') { e.preventDefault(); move(Math.min(7, rows().length - 1 - cur()) || 0); }
   else if (k === 'PageUp') { e.preventDefault(); move(-Math.min(7, cur())); }
-  else if ((k === 'Tab' || k === 'ArrowRight') && completion() && input.selectionStart === input.value.length) {
+  else if ((k === 'Tab' || k === 'ArrowRight') && !menu && !talk && drafts['/ai'] && /^\/ai $/i.test(input.value)) { // what was written and not sent
+    e.preventDefault(); input.value += drafts['/ai']; run();
+  } else if ((k === 'Tab' || k === 'ArrowRight') && completion() && input.selectionStart === input.value.length) {
     e.preventDefault();
     input.value += completion();
     run();
   } else if (k === 'Tab') {
     e.preventDefault();
     const it = items[sel];
-    if (!menu && it?.kind === 'hint') { input.value = it.path; run(); }
+    if (!menu && it?.kind === 'hint') go(it.path);
     else if (!menu && it?.kind === 'source') pick(it.path);
     else if (!menu && inStorage() && it?.kind === 'dir') enter(it.path);
     else move(e.shiftKey ? -1 : 1);
@@ -845,7 +954,7 @@ document.addEventListener('keydown', (e) => {
     if (menu) doAct(menu.sel);
     else if (e.shiftKey && !e.ctrlKey) openMenu();
     else activate(sel, e);
-  } else if (k === 'Delete' && (menu || input.selectionStart === input.value.length)) { // at the end of the text it has nothing to delete there
+  } else if (k === 'Delete' && FILES.includes((menu ? menu.item : items[sel])?.kind) && (menu || input.selectionStart === input.value.length)) { // at the end of the text it has nothing to delete there
     const id = e.shiftKey ? 'delete' : 'trash';
     if (!menu) openMenu();
     const i = menu ? menu.acts.findIndex((a) => a.id === id) : -1;
@@ -896,7 +1005,7 @@ window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(async ({ payload: d
   if (d.type !== 'drop' || dragging || prompt || talk || busy || !d.paths.length) return;
   const found = await invoke('dropped', { paths: d.paths });
   ++seq; // drop answers still on their way
-  input.value = ''; items = found; sel = 0; menu = null; armed = null; error = '';
+  input.value = ''; trail = []; shownFor = ''; items = found; sel = 0; menu = null; armed = null; error = '';
   if (found.length === 1) openMenu(); else render();
 });
 
@@ -904,15 +1013,16 @@ window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(async ({ payload: d
 foot.addEventListener('mousedown', (e) => { e.preventDefault(); const b = e.target.closest('button'); if (b) bloom(b, e); });
 doBtn.addEventListener('click', () => (prompt ? join() : menu ? doAct(menu.sel) : talk ? send(talk.item) : activate(sel)));
 moreBtn.addEventListener('click', () => {
-  if (prompt) { input.type = input.type === 'password' ? 'text' : 'password'; renderFoot(); }
+  if (prompt) { pw.type = pw.type === 'password' ? 'text' : 'password'; renderFoot(); }
   else if (menu) closeMenu();
   else openMenu();
 });
 
 // every summon starts with pins and suggestions (loaded on hide too, so the old query never flashes)
 function reset() {
+  keep();
   endPrompt(); endTalk();
-  input.value = '';
+  input.value = ''; trail = [];
   menu = null; armed = null;
   return run();
 }
@@ -947,7 +1057,7 @@ SeekThemes.follow(() => look, invoke);
 const speak = (l) => {
   SeekLang.set(l);
   for (const k in heads) delete heads[k];
-  if (!prompt) input.placeholder = tr(PLACEHOLDER);
+  if (!talk) input.placeholder = tr(PLACEHOLDER);
   input.setAttribute('aria-label', tr('Search')); list.setAttribute('aria-label', tr('Results'));
 };
 listen('lang', (e) => { speak(e.payload); run(); });

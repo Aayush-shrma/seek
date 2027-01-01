@@ -322,29 +322,34 @@ window.SeekPanel = (() => {
     shownState = c.state;
     box.classList.toggle('running', c.state === 'run');
     box.classList.toggle('made', c.state === 'done');
+    box.classList.toggle('failed', c.state === 'fail');
     el.classList.toggle('guess', c.state === 'run' && !c.progress);
     el.style.setProperty('--part', c.state === 'done' ? 1 : c.state === 'run' && c.progress ? c.progress / 1000 : 0);
     if (c.state === 'done' && before === 'run') pop(to, 'scale(.8)', 'bounce');
     const [b, s] = el.querySelector('.what').children;
     const bare = c.name.replace(/\.[^.]*$/, '');
-    b.textContent = c.name;
-    s.textContent = c.state === 'run' ? (c.progress ? tr('Converting… {0}%', Math.round(c.progress / 10)) : tr('Converting…')) : c.state === 'done' ? tr('Ready') : c.to ? `${size(c.size)} → ${bare}.${c.to}` : size(c.size);
+    b.textContent = c.state === 'done' ? c.more : c.name;
+    const time = c.secs > 2 ? ` · ${clock(c.secs)}` : '';
+    s.textContent = c.state === 'run' ? (c.progress ? tr('Converting… {0}%', Math.round(c.progress / 10)) : tr('Converting…')) + time : c.state === 'done' ? tr('Ready') : c.state === 'fail' ? c.more : c.to ? `${size(c.size)} → ${bare}.${c.to}` : size(c.size);
   }
 
   /** For the current results: 'storage', 'weather', 'convert', 'card' or '' and what's drawn for it. */
   function show(items, handlers) {
     on = handlers;
-    const kind = items[items.length - 1]?.data?.page ? 'storage' : items[0]?.data?.now ? 'weather' : items.some((i) => i.data?.convert) ? 'convert'
+    const kind = items[items.length - 1]?.data?.page ? 'storage' : items[0]?.data?.now ? 'weather' : items.some((i) => i.data?.convert) ? 'convert' : items[0]?.kind === 'ask' ? 'ask'
       : CARDS.includes(items[0]?.kind) && items.every((i) => CARDS.includes(i.kind) || i.kind === 'info') ? 'card' : '';
+    const wait = items[0]?.data?.wait;
+    if (!wait) box.classList.remove('waits'); else box.classList.add('waits');
     if (kind !== el.dataset.kind) {
       el.dataset.kind = kind; el.hidden = !kind; el.innerHTML = ''; canvas = null; drawn = ''; curve = null; page = null;
       cancelAnimationFrame(frame);
       box.classList.toggle('storage', kind === 'storage'); box.classList.toggle('weather', kind === 'weather');
-      box.classList.toggle('convert', kind === 'convert'); box.classList.toggle('card', kind === 'card'); box.classList.remove('running', 'made');
+      box.classList.toggle('convert', kind === 'convert'); box.classList.toggle('card', kind === 'card'); box.classList.toggle('ask', kind === 'ask'); box.classList.remove('running', 'made', 'failed');
     }
     if (kind === 'storage') storage(items);
     if (kind === 'weather') weather(items);
     if (kind === 'convert' && !el.firstElementChild) convert(items.find((i) => i.data?.convert).data.convert);
+    if (kind === 'ask') { const html = on.pills(items[0].data.desk); if (drawn !== html) el.innerHTML = drawn = html; }
     if (kind === 'card' && !el.firstElementChild) card(items[0]);
     return kind;
   }

@@ -64,8 +64,8 @@ rm -rf ~/.config/dev.seek.launcher ~/.local/share/dev.seek.launcher ~/.cache/see
 | `/clip` | Clipboard history: text you copied lately. Enter pastes it into the app you came from. Kept in memory only |
 | `/emoji fire` | Finds an emoji and pastes it |
 | `/wifi` | Wi-Fi networks: connect, disconnect, forget, or copy a saved password (Windows) |
-| `/ai fix the login crash` | Ask Claude Code, Codex, OpenCode or a model in T3 Code, without opening it. Enter sends; you watch its steps, read the answer and reply right there, or close Seek and get a notification when it's done. Say "this" and what you copied goes with it. Ctrl+K picks the agent, the model, the folder, and whether it may run commands (off at first: it can only edit files; T3 Code uses its own setting) |
-| `/ai rounding` | Your chats with all four, found by what was said, and what's running now. Enter opens one to read or answer. Ctrl+K can stop it, or hand it to another agent. On any file, Actions → "Which AI chat changed this?" |
+| `/ai fix the login crash` | Ask Claude Code, Codex, OpenCode or a model in T3 Code, without opening it. Enter sends; you watch its steps, read the answer and reply right there, or close Seek and get a notification when it's done. Say "this" and what you copied goes with it. Shift+Enter starts a new line. The buttons under the search box (or Ctrl+K) pick the agent, the model, the folder, and whether it may run commands (off at first: it can only edit files; T3 Code uses its own setting) |
+| `/chats rounding` | Your chats with all four, found by what was said, and what's running now. Enter opens one to read or answer. Ctrl+K can stop it, or hand it to another agent. On any file, Actions → "Which AI chat changed this?" |
 | `/github` | Your issues, pull requests and projects, read inside Seek. Enter on an open issue gives it to an agent in your copy of the project. Uses the sign-in of the [GitHub CLI](https://cli.github.com); `/github owner/project` shows any public project without it |
 | `/lost report` | Where did that file go? Files that were moved, renamed or deleted, when, and where they are now. Enter opens them, or puts them back from the Recycle Bin |
 | `/storage` | What fills your drives, as a chart you can walk through with the arrow keys, and what grew since last week |
@@ -102,7 +102,8 @@ Seek learns from what you pick: if you type `power` and open PowerShell, then `p
 | Drag a result out | Drops the file (a copy, the original stays) or text into another app |
 | Drop a file on the bar | Shows what you can do with it |
 | → / ← in `/storage` | Into the selected folder / back out. Clicking the chart works too, its middle goes back |
-| ← / Esc | Leave the actions menu; Esc again clears, then hides |
+| ← | Leave the actions menu |
+| Esc | One step back: out of the menu, the chat, the folder or the file you picked, to the row you came from. With no step left it clears, then hides |
 | Tab on a `/` hint | Autocomplete the command |
 
 ## Settings

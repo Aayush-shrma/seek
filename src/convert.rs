@@ -180,6 +180,7 @@ struct Job {
     id: u64,
     src: PathBuf,
     to: &'static str,
+    at: std::time::Instant,
     /// Of 1000; 0: not known.
     progress: u64,
     state: State,
@@ -214,7 +215,7 @@ impl Converter {
         let mut child = c.spawn().map_err(|e| e.to_string())?;
         let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
         jobs.retain(|j| j.src != src);
-        jobs.push(Job { id, src: src.into(), to, progress: 0, state: State::Running(stdin) });
+        jobs.push(Job { id, src: src.into(), to, at: std::time::Instant::now(), progress: 0, state: State::Running(stdin) });
         let old = jobs.len().saturating_sub(20);
         let mut n = 0;
         jobs.retain(|j| matches!(j.state, State::Running(_)) || { n += 1; n > old });
@@ -296,13 +297,14 @@ impl Converter {
     fn data(&self, p: &Path, to: &str) -> serde_json::Value {
         let jobs = self.jobs.lock().unwrap();
         let job = jobs.iter().find(|j| j.src == p);
-        let (state, to) = match job.map(|j| (&j.state, j.to)) {
-            Some((State::Running(_), to)) => ("run", to),
-            Some((State::Done(out), x)) if out.exists() && (to.is_empty() || to == x) => ("done", x),
-            _ => ("", to),
+        let (state, to, more) = match job.map(|j| (&j.state, j.to)) {
+            Some((State::Running(_), to)) => ("run", to, String::new()),
+            Some((State::Done(out), x)) if out.exists() && (to.is_empty() || to == x) => ("done", x, name(out)),
+            Some((State::Failed(why), x)) if to == x => ("fail", x, why.clone()),
+            _ => ("", to, String::new()),
         };
         let ext = p.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-        json!({ "convert": { "path": p.to_string_lossy(), "name": name(p), "from": ext, "to": to, "size": p.metadata().map(|m| m.len()).unwrap_or(0), "state": state, "progress": job.map_or(0, |j| j.progress) } })
+        json!({ "convert": { "path": p.to_string_lossy(), "name": name(p), "from": ext, "to": to, "size": p.metadata().map(|m| m.len()).unwrap_or(0), "state": state, "more": more, "secs": job.map_or(0, |j| j.at.elapsed().as_secs()), "progress": job.map_or(0, |j| j.progress) } })
     }
 
     /// One file: how its conversion is going, and what else it can become.
@@ -314,7 +316,7 @@ impl Converter {
         let data = self.data(p, "");
         let mut out = vec![];
         if data["convert"]["state"] == "run" {
-            return vec![Item { data, ..item("stop", t("Stop"), t("You can close Seek: it tells you when it's ready"), path, 0) }];
+            return vec![Item { data, ..item("stop", t("Stop"), t("You can close the bar: Seek tells you when it's ready"), path, 0) }];
         }
         let ended = self.jobs.lock().unwrap().iter().find(|j| j.src == p).and_then(|j| match &j.state {
             State::Done(o) => Some((j.to, Ok(o.clone()))),
@@ -326,13 +328,14 @@ impl Converter {
                 let sub = o.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
                 out.push(Item { group: "Ready".into(), data, ..item(if o.is_dir() { "dir" } else { "file" }, name(&o), sub, o.to_string_lossy(), 0) });
             }
-            Some((to, Err(e))) => out.push(Item { data: self.data(p, to), ..item("info", t("It couldn't be converted"), e, "", 0) }),
+            Some((to, Err(e))) if targets(k).contains(&to) => out.push(Item { group: "It couldn't be converted".into(), data: self.data(p, to), ..item("convert", f("Try {0} again", &[label(to)]), e, format!("{to}|{path}"), 0) }),
             _ => {}
         }
         // "… to w" narrows the list
         let want = after_to(tail).unwrap_or(tail.trim()).to_lowercase();
         let fits = |to: &str| want.is_empty() || to.starts_with(&want) || label(to).to_lowercase().starts_with(&want) || named(&want) == Some(to);
-        for to in targets(k).into_iter().filter(|to| fits(to)) {
+        let tried = out.iter().find(|i| i.kind == "convert").map(|i| i.path.clone());
+        for to in targets(k).into_iter().filter(|to| fits(to) && tried != Some(format!("{to}|{path}"))) {
             let mut data = self.data(p, to);
             data["convert"]["to"] = to.into();
             data["convert"]["state"] = "".into();
@@ -478,7 +481,8 @@ fn make(src: &Path, (from, kind): (&str, Kind), to: &str, dir: &Path) -> R<()> {
     match (kind, to) {
         (Kind::Image, "docx" | "txt") => text(&crate::content::ocr_image(&src.to_string_lossy())),
         (Kind::Image, _) => image_to(src, to, &out),
-        (Kind::Pdf, "png" | "jpg") => pages(src, to, &dir.join("out")),
+        _ if src.metadata().is_ok_and(|m| m.len() == 0) => Err("This file is empty".into()),
+        (Kind::Pdf, "png" | "jpg") => pages(src, to, &dir.join("out"), 1.0),
         (Kind::Pdf, _) => {
             let plain = crate::content::pdf_all(&src.to_string_lossy());
             if plain.trim().is_empty() {
@@ -486,7 +490,9 @@ fn make(src: &Path, (from, kind): (&str, Kind), to: &str, dir: &Path) -> R<()> {
             }
             // Word knows what belongs together: words, headings, tables
             let docx = if to == "docx" { out.clone() } else { dir.join("read.docx") };
-            if has.word && office(src, "docx", &docx).is_ok() {
+            // a copy: Word asks, unseen, whether to open a file again that it was closed by force with
+            let copy = dir.join("read.pdf");
+            if has.word && std::fs::copy(src, &copy).is_ok() && office(&copy, "docx", &docx).is_ok() {
                 if to == "docx" {
                     return Ok(());
                 }
@@ -531,7 +537,7 @@ fn make(src: &Path, (from, kind): (&str, Kind), to: &str, dir: &Path) -> R<()> {
         (Kind::Slides, "pdf" | "png" | "jpg") => {
             let pdf = if to == "pdf" { out } else { dir.join("slides.pdf") };
             if has.ppt { office::microsoft("PowerPoint", src, "pdf", &pdf)? } else { office::libre(src, "pdf", &pdf, dir)? }
-            if to == "pdf" { Ok(()) } else { pages(&pdf, to, &dir.join("out")) }
+            if to == "pdf" { Ok(()) } else { pages(&pdf, to, &dir.join("out"), 1.0) }
         }
         (Kind::Slides, _) => {
             let blocks = paper::read(src, from)?;
@@ -549,7 +555,7 @@ fn make(src: &Path, (from, kind): (&str, Kind), to: &str, dir: &Path) -> R<()> {
                 "csv" => sheets.iter().enumerate().try_for_each(|(i, (name, rows))| {
                     // one file for each sheet
                     let name: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { ' ' } else { c }).collect();
-                    std::fs::write(dir.join("out").join(format!("{:02} {name}.csv", i + 1)), paper::to_csv(rows)).map_err(|e| e.to_string())
+                    std::fs::write(dir.join("out").join(format!("{}.csv", format!("{:02} {name}", i + 1).trim())), paper::to_csv(rows)).map_err(|e| e.to_string())
                 }),
                 _ => paper::write(&paper::tables(&sheets), &title, to, &out),
             }
@@ -568,10 +574,14 @@ fn scanned(src: &Path, dir: &Path) -> R<String> {
     }
     let scans = dir.join("scans");
     std::fs::create_dir_all(&scans).map_err(|e| e.to_string())?;
-    pages(src, "png", &scans)?;
+    pages(src, "png", &scans, 0.4)?;
     let mut all: Vec<PathBuf> = std::fs::read_dir(&scans).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).collect();
     all.sort();
-    Ok(all.iter().map(|p| crate::content::ocr_image(&p.to_string_lossy())).collect::<Vec<_>>().join("\n\n"))
+    Ok(all.iter().enumerate().take_while(|_| !stopped()).map(|(i, p)| {
+        let text = crate::content::ocr_image(&p.to_string_lossy());
+        progress(0.4 + 0.55 * (i + 1) as f64 / all.len() as f64);
+        text
+    }).collect::<Vec<_>>().join("\n\n"))
 }
 
 // ---------- images ----------
@@ -676,9 +686,9 @@ fn picture_pdf(b: &[u8], w: u32, h: u32) -> Vec<u8> {
     out
 }
 
-/// Every page of a PDF as an image, sharp enough to read and print.
+/// Every page of a PDF as an image, sharp enough to read and print. `part`: how much of the whole job this is.
 #[cfg(windows)]
-fn pages(src: &Path, to: &str, into: &Path) -> R<()> {
+fn pages(src: &Path, to: &str, into: &Path, part: f64) -> R<()> {
     use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
     use windows::Graphics::Imaging::BitmapEncoder;
     use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
@@ -708,15 +718,15 @@ fn pages(src: &Path, to: &str, into: &Path) -> R<()> {
             let mut b = vec![0; len as usize];
             r.ReadBytes(&mut b)?;
             std::fs::write(into.join(format!("{:0digits$}.{to}", i + 1)), b).map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))?;
-            progress((i + 1) as f64 / n as f64);
+            progress(part * (i + 1) as f64 / n as f64);
         }
         Ok(())
     };
-    go().map_err(|e| if e.code().0 == 0x8007_052Bu32 as i32 { "The file is damaged, or protected with a password".into() } else { e.message() })
+    go().map_err(|e| if e.code() == windows::Win32::Foundation::E_FAIL { e.message() } else { "The file is damaged, or protected with a password".into() })
 }
 
 #[cfg(not(windows))]
-fn pages(_: &Path, _: &str, _: &Path) -> R<()> {
+fn pages(_: &Path, _: &str, _: &Path, _: f64) -> R<()> {
     Err("Seek can't convert that".into())
 }
 
@@ -871,7 +881,7 @@ mod tests {
         assert!(load(&d.join("b.bmp")).unwrap().0.into_rgb8().get_pixel(0, 0).0 == [255; 3], "see-through is white, not black");
         image_to(&src, "pdf", &d.join("b.pdf")).unwrap();
         #[cfg(windows)]
-        pages(&d.join("b.pdf"), "png", &d).unwrap();
+        pages(&d.join("b.pdf"), "png", &d, 1.0).unwrap();
         #[cfg(windows)]
         assert!(load(&d.join("1.png")).unwrap().0.width() > 1500);
         std::fs::remove_dir_all(d).unwrap();

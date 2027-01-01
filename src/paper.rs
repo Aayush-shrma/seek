@@ -674,7 +674,7 @@ pub fn sheets(p: &Path, ext: &str) -> R<Vec<Sheet>> {
         "csv" | "tsv" => Ok(vec![(String::new(), csv(&text_of(p)?, (ext == "tsv").then_some('\t')))]),
         "json" => from_json(&text_of(p)?),
         _ => {
-            let mut book = calamine::open_workbook_auto(p).map_err(|e| e.to_string())?;
+            let mut book = calamine::open_workbook_auto(p).map_err(|_| "The file is damaged, or protected with a password")?;
             let cell = |d: &Data| match d {
                 Data::Int(i) => Value::from(*i),
                 Data::Float(x) => number(*x),

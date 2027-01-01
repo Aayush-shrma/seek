@@ -432,6 +432,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/clip ", "Clipboard history"),
     ("/emoji ", "Find an emoji"),
     ("/ai ", "Ask an AI agent, watch it work and answer it, without leaving Seek"),
+    ("/chats ", "Search what was said in your AI chats"),
     ("/github ", "Your issues and pull requests: read them here or give one to an agent"),
     ("/lost ", "Files that were moved, renamed or deleted: find them or put them back"),
     ("/storage ", "See what fills your drives"),
@@ -492,6 +493,9 @@ impl Core {
         }
         if let Some(rest) = after("/ai") {
             return self.ai_items(rest, max);
+        }
+        if let Some(rest) = after("/chats") {
+            return self.chat_items(rest, max);
         }
         if let Some(rest) = after("/github").or_else(|| after("/gh")) {
             // the space after a project's name says it's complete
@@ -584,7 +588,7 @@ impl Core {
             out.extend(timer::offer(rest));
         }
         out.extend(self.cfg.read().unwrap().quicks.iter().filter_map(|k| k.find(q, &lq)));
-        for (title, cmd) in [("Clipboard history", "/clip "), ("Emoji", "/emoji "), ("Weather", "/weather "), ("Storage", "/storage "), ("Disk space", "/storage "), ("Timer", "/timer "), ("Search inside files", "/find "), ("Convert a file", "/convert "), ("AI chats", "/ai "), ("Ask an AI agent", "/ai "), ("GitHub issues", "/github "), ("Pull requests", "/github "), ("Lost files", "/lost "), ("Deleted files", "/lost "), #[cfg(windows)] ("Wi-Fi networks and passwords", "/wifi "), #[cfg(windows)] ("Wifi", "/wifi ")] {
+        for (title, cmd) in [("Clipboard history", "/clip "), ("Emoji", "/emoji "), ("Weather", "/weather "), ("Storage", "/storage "), ("Disk space", "/storage "), ("Timer", "/timer "), ("Search inside files", "/find "), ("Convert a file", "/convert "), ("AI chats", "/chats "), ("Ask an AI agent", "/ai "), ("GitHub issues", "/github "), ("Pull requests", "/github "), ("Lost files", "/lost "), ("Deleted files", "/lost "), #[cfg(windows)] ("Wi-Fi networks and passwords", "/wifi "), #[cfg(windows)] ("Wifi", "/wifi ")] {
             if let Some(s) = named(title).filter(|_| lq.len() >= 3) {
                 if !out.iter().any(|o: &Item| o.path == cmd) {
                     out.push(item("hint", t(title), f("Same as typing {0}", &[cmd.trim()]), cmd, 150 + s));
@@ -639,33 +643,32 @@ impl Core {
         out
     }
 
-    /// `/ai`: a sentence is something to ask, and the chats it's found in; one word only looks for chats first.
-    fn ai_items(&self, q: &str, max: usize) -> Vec<Item> {
+    /// `/chats`: what was said in them, or the ones that changed a file.
+    fn chat_items(&self, q: &str, max: usize) -> Vec<Item> {
         let excluded = self.cfg.read().unwrap().excluded.clone();
         let mut out = self.chats.items(q, max, &excluded, |p| self.lost.before(p));
-        if std::path::Path::new(q).is_absolute() {
-            if out.is_empty() { out.push(chats::Chats::nothing(q)) }
-            return out;
-        }
         if q.is_empty() {
             out.retain(|i| !self.agents.shows(&i.path));
             out.splice(0..0, self.agents.rows());
         }
         out.sort_by_key(|i| i.group != "Working now");
+        if out.is_empty() { out.push(chats::Chats::nothing(q)) }
+        out
+    }
+
+    /// `/ai`: what's typed is something to ask, never a search. Without text: the chats to go on with.
+    fn ai_items(&self, q: &str, max: usize) -> Vec<Item> {
+        let excluded = self.cfg.read().unwrap().excluded.clone();
         let picked = self.home.lock().unwrap().ai.dir.clone();
         let desk = self.desk(agents::sorted(self.chats.projects(&excluded), q, &picked));
         if desk["who"].is_null() {
-            if out.is_empty() { out.push(chats::Chats::nothing(q)) }
-            return out;
+            return self.chat_items(q, max);
         }
         let dir = desk["dirs"][0].as_str().unwrap_or_default().to_string();
-        let name = PathBuf::from(&dir).file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let mut sub = vec![f("{0} in {1}", &[desk["who"]["tool"].as_str().unwrap_or_default(), &name])];
+        let mut sub = vec![t(if q.is_empty() { "Type what it should do" } else { "Enter sends it, Shift+Enter starts a new line" }).to_string()];
         let mut data = serde_json::json!({ "desk": desk, "text": q });
         let who = data["desk"]["who"]["name"].as_str().unwrap_or_default().to_string();
-        if q.is_empty() {
-            sub.push(t("Type after /ai what it should do").into());
-        } else if agents::points(q) {
+        if agents::points(q) {
             // seen before it's sent
             if clip::has_image() {
                 data["clip"] = "image".into();
@@ -676,8 +679,12 @@ impl Core {
             }
         }
         let ask = Item { icon: chats::icon(data["desk"]["who"]["tool"].as_str().unwrap_or_default()), data, ..item("ask", f("Ask {0}", &[&who]), sub.join(" · "), dir, 0) };
-        let last = !q.is_empty() && !q.contains(' ') && !out.is_empty();
-        out.insert(if last { out.len() } else { 0 }, ask);
+        let mut out = vec![ask];
+        if q.is_empty() {
+            out.extend(self.chat_items(q, max).into_iter().filter(|i| i.kind == "chat"));
+        } else {
+            out.push(item("hint", t("Search your chats for this instead"), "/chats", format!("/chats {}", chats::line(q)), 0));
+        }
         out
     }
 
