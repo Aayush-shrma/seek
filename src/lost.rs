@@ -45,6 +45,19 @@ fn there(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
 
+/// Are these on different drives?
+fn other_drive(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    return a.components().next() != b.components().next();
+    #[cfg(not(windows))]
+    {
+        // paths don't say it there; the files may be gone, their folders rarely are
+        use std::os::unix::fs::MetadataExt;
+        let drive = |p: &Path| std::fs::metadata(p.parent()?).ok().map(|m| m.dev());
+        matches!((drive(a), drive(b)), (Some(a), Some(b)) if a != b)
+    }
+}
+
 #[derive(Default)]
 struct Journal {
     all: Vec<Entry>,
@@ -85,7 +98,7 @@ impl Journal {
         for p in gone {
             // the same name appeared somewhere else: at the same moment on this drive, some time before on another
             let to = self.new.iter().rev().map(|n| (&n.0, now.saturating_sub(n.1))).find(|(n, ago)| {
-                n.file_name() == p.file_name() && **n != p && (*ago < 10 || n.components().next() != p.components().next()) && worth(n) && there(n)
+                n.file_name() == p.file_name() && **n != p && (*ago < 10 || other_drive(n, &p)) && worth(n) && there(n)
             });
             // made minutes ago and gone already: a program's temporary file, nothing lost
             if to.is_none() && self.new.iter().any(|n| n.0 == p) {
@@ -284,6 +297,7 @@ mod tests {
         // to another drive: a copy first, the original goes when it's done
         assert!(!go(&mut j, vec![New(p(r"D:\film.mkv"))], 1400, &[r"D:\film.mkv", r"C:\a\film.mkv"]));
         assert!(go(&mut j, vec![Gone(p(r"C:\a\film.mkv"))], 1700, &[r"D:\film.mkv"]));
+        #[cfg(windows)] // elsewhere the folders would have to be there to know their drive
         assert_eq!(last(&j).unwrap().1, Some(p(r"D:\film.mkv")));
         // on the same drive a file of that name from minutes ago is another one
         assert!(!go(&mut j, vec![New(p(r"C:\x\notes.txt"))], 2000, &[r"C:\x\notes.txt"]));
