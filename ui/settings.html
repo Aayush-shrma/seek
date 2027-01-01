@@ -118,6 +118,7 @@
     .item + .item { border-top: 1px solid var(--line); }
     .badge { width: 34px; height: 34px; flex: none; display: grid; place-items: center; }
     .badge svg { width: 34px; height: 34px; }
+    .badge img { width: 28px; height: 28px; object-fit: contain; border-radius: 7px; }
     .badge svg.txt { width: 22px; height: 22px; stroke: var(--dim); fill: none; stroke-width: 1.7; stroke-linecap: round; }
     .quick .text { flex: 1; min-width: 0; }
     .quick .text div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -171,7 +172,7 @@
     <div class="tab" data-p="look"><svg viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.6-.9 1.2-1.8-.5-1.1.2-2.2 1.4-2.2H17a4 4 0 0 0 4-4c0-5.5-4-10-9-10z"/><circle cx="7.5" cy="11" r="1"/><circle cx="10" cy="7" r="1"/><circle cx="15" cy="7.5" r="1"/></svg>Appearance</div>
     <div class="tab" data-p="perf"><svg viewBox="0 0 24 24"><path d="M4.5 18a9 9 0 1 1 15 0M12 14l4-5"/><circle cx="12" cy="14" r="1.3"/></svg>Performance</div>
     <div class="tab" data-p="quick"><svg viewBox="0 0 24 24"><path d="M13 3 5 13h6l-1 8 8-10h-6z"/></svg>Quicklinks</div>
-    <div class="tab" data-p="text"><svg viewBox="0 0 24 24"><path d="M4 7V5h16v2M9 19h6M12 5v14"/></svg>Images &amp; PDFs</div>
+    <div class="tab" data-p="text"><svg viewBox="0 0 24 24"><path d="M4 7V5h16v2M9 19h6M12 5v14"/></svg>Text in files</div>
     <div class="tab" data-p="data"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg>Index &amp; data</div>
     <div class="tab" data-p="about"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/></svg>About<span class="dot" id="updDot" hidden></span></div>
   </nav>
@@ -288,6 +289,10 @@
           <div class="text"><div>Read text in PDFs</div><div class="sub">For /pdf. Works in the background when there are new PDFs.</div></div>
           <label class="switch"><input type="checkbox" data-cfg="index_pdfs" aria-label="Read text in PDFs" /><span></span></label>
         </div>
+        <div class="row" data-k="word excel powerpoint documents text background">
+          <div class="text"><div>Read text in documents</div><div class="sub">For /word, /excel, /ppt and /text. Works in the background when there are new ones.</div></div>
+          <label class="switch"><input type="checkbox" data-cfg="index_docs" aria-label="Read text in documents" /><span></span></label>
+        </div>
         <div class="row" data-k="clipboard history copy">
           <div class="text"><div>Clipboard history</div><div class="sub">For /clip. In memory only, gone when Seek quits.</div></div>
           <label class="switch"><input type="checkbox" data-cfg="clipboard" aria-label="Clipboard history" /><span></span></label>
@@ -318,8 +323,8 @@
     </section>
 
     <section class="page" id="p-text">
-      <h1>Images &amp; PDFs</h1>
-      <p class="lead">Search the words inside pictures with <b>/img</b> and inside PDFs with <b>/pdf</b>. Everything stays on this PC.</p>
+      <h1>Text in files</h1>
+      <p class="lead">Search the words inside your files: <b>/img</b>, <b>/pdf</b>, <b>/word</b>, <b>/excel</b>, <b>/ppt</b>, <b>/text</b>, or all of them with <b>/find</b>. Everything stays on this PC.</p>
       <div class="card">
         <div class="row" data-k="images ocr screenshots pictures img text">
           <div class="text"><div>Read text in images</div><div class="sub">Pictures of any kind become searchable with /img</div></div>
@@ -329,6 +334,10 @@
           <div class="text"><div>Read text in PDFs</div><div class="sub">Search inside PDFs with /pdf</div></div>
           <label class="switch"><input type="checkbox" data-cfg="index_pdfs" aria-label="Read text in PDFs" /><span></span></label>
         </div>
+        <div class="row" data-k="word excel powerpoint documents text markdown csv">
+          <div class="text"><div>Read text in documents</div><div class="sub">Word, Excel, PowerPoint, OpenDocument, CSV, text and Markdown files</div></div>
+          <label class="switch"><input type="checkbox" data-cfg="index_docs" aria-label="Read text in documents" /><span></span></label>
+        </div>
         <div class="row" data-k="status progress rescan">
           <div class="text status"><span class="pulse" id="pulse"></span><span class="sub" id="contentStatus" style="margin:0"></span></div>
           <button id="rescan">Rescan now</button>
@@ -337,7 +346,7 @@
       <h2>Folders to watch</h2>
       <div class="card" data-k="folders watch add remove directory">
         <div class="row">
-          <div class="text"><div class="sub" style="margin:0">New images and PDFs in these folders, and every folder inside them, are read within seconds. Game Bar captures (Videos\Captures) are always included.</div></div>
+          <div class="text"><div class="sub" style="margin:0">New files in these folders, and every folder inside them, are read within seconds. Game Bar captures (Videos\Captures) are always included.</div></div>
           <button class="primary" id="addFolder">+ Add folder</button>
         </div>
         <div class="folders" id="folders"></div>
@@ -360,6 +369,14 @@
           <div class="text"><div>Settings file</div><div class="sub">Every setting, as JSON</div></div>
           <button id="config">Open</button>
         </div>
+      </div>
+      <h2>Left out</h2>
+      <div class="card" data-k="exclude excluded ignore hide skip private folders left out">
+        <div class="row">
+          <div class="text"><div class="sub" style="margin:0">Nothing in these folders shows up in searches: no file names, no text inside them, and nothing in /lost or /ai.</div></div>
+          <button class="primary" id="addExcluded">+ Leave out a folder</button>
+        </div>
+        <div class="folders" id="excluded"></div>
       </div>
     </section>
 
@@ -433,11 +450,11 @@
       paintFlags();
     }));
 
-    const ALL = ['files', 'ocr_images', 'index_pdfs', 'clipboard', 'home', 'icons', 'animations'];
+    const ALL = ['files', 'ocr_images', 'index_pdfs', 'index_docs', 'clipboard', 'home', 'icons', 'animations'];
     const MODES = {
       low: ['Low', 'Apps, files and commands only: switch on what you want below. Gives memory back seconds after it closes.', ['files', 'icons']],
-      normal: ['Normal', 'Every feature. Reads images and PDFs gently, and gives memory back after 30 seconds.', ALL],
-      high: ['High', 'Every feature, always ready in memory. Reads images and PDFs three at a time.', ALL],
+      normal: ['Normal', 'Every feature. Reads the text in files gently, and gives memory back after 10 seconds.', ALL],
+      high: ['High', 'Every feature. Reads the text in files three at a time, and gives memory back after a minute.', ALL],
     };
     Object.entries(MODES).forEach(([id, [name, sub, on]], n) => {
       const b = document.createElement('button');
@@ -600,7 +617,10 @@
       ['imdb', 'IMDb', 'https://www.imdb.com/find/?q={query}'], ['pin', 'Pinterest', 'https://www.pinterest.com/search/pins/?q={query}'],
       ['li', 'LinkedIn', 'https://www.linkedin.com/search/results/all/?keywords={query}'], ['wa', 'WhatsApp', 'https://web.whatsapp.com/'],
     ];
-    const badge = (text) => `<span class="badge">${SeekLogos.of(text.trim()) || '<svg class="txt" viewBox="0 0 24 24"><path d="M4 6h16M4 10h16M4 14h10M4 18h7"/></svg>'}</span>`;
+    // its icon as a browser on this PC saved it, else its letter
+    const siteIcon = (host, letter) => `<img src="${navigator.userAgent.includes('Windows') ? 'http://icon.localhost/' : 'icon://localhost/'}${encodeURIComponent('site:' + host)}" alt="" data-g="${letter.replace(/"/g, '&quot;')}">`;
+    document.addEventListener('error', (e) => { if (e.target.dataset?.g) e.target.outerHTML = e.target.dataset.g; }, true);
+    const badge = (text) => `<span class="badge">${SeekLogos.of(text.trim(), siteIcon) || '<svg class="txt" viewBox="0 0 24 24"><path d="M4 6h16M4 10h16M4 14h10M4 18h7"/></svg>'}</span>`;
     const isLink = (t) => !!SeekLogos.of(t.trim());
     let quicks = [];       // as edited; only complete ones are saved
     let editing = null;
@@ -672,25 +692,34 @@
     // ---------- images & pdfs ----------
     const folderIcon = '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" fill="#f2c94c"/><path d="M3 9h18v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" fill="#ffd968"/></svg>';
     function renderFolders() {
-      const box = $('folders');
+      folderList($('folders'), 'content_dirs', tr('No folders yet. Add one to search the text inside its files.'), 'Folder removed; its text leaves the index');
+      folderList($('excluded'), 'excluded', tr('No folder is left out.'), 'Searching it again; Seek is scanning');
+    }
+    function folderList(box, key, none, said) {
       box.innerHTML = '';
-      if (!cfg.content_dirs.length) { box.innerHTML = `<div class="empty">${tr('No folders yet. Add one to search the text inside its images and PDFs.')}</div>`; return; }
-      cfg.content_dirs.forEach((d, i) => {
+      if (!cfg[key].length) { box.innerHTML = `<div class="empty">${none}</div>`; return; }
+      cfg[key].forEach((d, i) => {
         const row = document.createElement('div');
         row.className = 'folder'; row.style.animationDelay = `${i * 25}ms`;
         row.innerHTML = folderIcon + `<span class="path"></span><button aria-label="${tr('Remove folder')}">${tr('Remove')}</button>`;
         const p = row.querySelector('.path'); p.textContent = d; p.title = d;
         row.querySelector('button').onclick = async () => {
-          if (await save({ content_dirs: cfg.content_dirs.filter((x) => x !== d) }, 'Folder removed; its text leaves the index')) renderFolders();
+          if (await save({ [key]: cfg[key].filter((x) => x !== d) }, said)) renderFolders();
         };
         box.appendChild(row);
       });
     }
     $('addFolder').onclick = async () => {
-      const d = await invoke('pick_folder');
+      const d = await invoke('pick_folder', { exclude: false });
       if (!d) return;
       if (cfg.content_dirs.some((x) => x.toLowerCase() === d.toLowerCase())) return toast('That folder is already watched');
       if (await save({ content_dirs: [...cfg.content_dirs, d] }, 'Folder added; reading it now')) renderFolders();
+    };
+    $('addExcluded').onclick = async () => {
+      const d = await invoke('pick_folder', { exclude: true });
+      if (!d) return;
+      if (cfg.excluded.some((x) => x.toLowerCase() === d.toLowerCase())) return toast('That folder is already left out');
+      if (await save({ excluded: [...cfg.excluded, d] }, 'Left out of every search from now on')) renderFolders();
     };
     $('rescan').onclick = () => invoke('maintenance', { what: 'rescan' }).then(() => toast('Rescanning folders'));
 
@@ -735,7 +764,7 @@
 
     // ---------- load ----------
     function renderStatus(s) {
-      $('contentStatus').textContent = (cfg.ocr_images || cfg.index_pdfs) ? s.content : tr('Off');
+      $('contentStatus').textContent = (cfg.ocr_images || cfg.index_pdfs || cfg.index_docs) ? s.content : tr('Off');
       $('pulse').className = s.contentBusy ? 'pulse busy' : 'pulse';
       $('filesSub').textContent = !cfg.files ? tr('Off (Performance)') : tr(s.indexingFiles ? 'Scanning your drives… {0} so far' : '{0} files and folders indexed on every drive', s.files.toLocaleString());
       $('learnSub').textContent = s.learned || s.suggested ? tr('What you picked for {0} searches, ranked first next time, and {1} things you opened, for suggestions', s.learned, s.suggested) : tr('Nothing learned yet: pick results and Seek ranks them first next time');

@@ -1,20 +1,33 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+mod agents;
 mod apps;
 mod calc;
+mod chats;
 mod chatgpt;
 mod clip;
 mod content;
+mod convert;
+mod docs;
 mod emoji;
 mod files;
+mod github;
 #[cfg(windows)]
 mod glass;
 mod icon;
 mod lang;
+mod lost;
+mod money;
+mod office;
+mod paper;
+mod sites;
+mod storage;
+mod timer;
 #[cfg(windows)]
 mod uninstall;
 mod update;
+mod weather;
 #[cfg(windows)]
 mod wifi;
 
@@ -34,10 +47,13 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 #[serde(default)]
 struct Config {
     hotkey: String,
-    /// Folders scanned for text inside images and PDFs.
+    /// Folders scanned for text inside images, PDFs and documents.
     content_dirs: Vec<PathBuf>,
+    /// Nothing in these is found, by name or by the text inside.
+    excluded: Vec<PathBuf>,
     ocr_images: bool,
     index_pdfs: bool,
+    index_docs: bool,
     web_search: String,
     max_results: usize,
     look: Look,
@@ -67,15 +83,18 @@ struct Quick {
 }
 
 impl Config {
-    /// Give RAM back this long after the bar closes. None: stay ready.
-    fn trim_after(&self) -> Option<std::time::Duration> {
+    fn reads(&self) -> content::On {
+        [self.ocr_images, self.index_pdfs, self.index_docs]
+    }
+    /// Give RAM back this long after the bar closes. Opening it again takes the same 75 ms either way.
+    fn trim_after(&self) -> std::time::Duration {
         match self.mode.as_str() {
-            "low" => Some(std::time::Duration::from_secs(3)),
-            "high" => None,
-            _ => Some(std::time::Duration::from_secs(30)),
+            "low" => std::time::Duration::from_secs(4), // after `NAP`
+            "high" => std::time::Duration::from_secs(60),
+            _ => std::time::Duration::from_secs(10),
         }
     }
-    /// Images and PDFs read at the same time.
+    /// Images, PDFs and documents read at the same time.
     fn readers(&self) -> usize {
         if self.mode == "high" { 3 } else { 1 }
     }
@@ -167,8 +186,10 @@ impl Default for Config {
         Config {
             hotkey: "Alt+Space".into(),
             content_dirs: dirs,
+            excluded: vec![],
             ocr_images: true,
             index_pdfs: true,
+            index_docs: true,
             web_search: "https://www.google.com/search?q=".into(),
             max_results: 40,
             look: Look::default(),
@@ -195,7 +216,7 @@ impl Default for Config {
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
 struct Item {
-    kind: String, // app file dir img pdf calc web url shell sys hint info clip emoji snip wifi
+    kind: String, // app file dir img pdf doc calc web url shell sys hint info clip emoji snip wifi place day timer newtimer bin chat do source convert stop
     title: String,
     sub: String,
     path: String,
@@ -206,6 +227,9 @@ struct Item {
     group: String,
     /// What the UI draws the icon from, if not `path`: a website (its logo) or a Wi-Fi network's state.
     icon: String,
+    /// What the page draws for this row: sizes for /storage, temperatures for /weather, formats for /convert.
+    #[serde(skip_serializing_if = "serde_json::Value::is_null")]
+    data: serde_json::Value,
 }
 
 /// What an empty bar shows. Its own file: older versions of Seek reject a history.json with unknown keys.
@@ -214,6 +238,13 @@ struct Item {
 struct Home {
     pins: Vec<Item>,
     used: Vec<Used>,
+    /// Where /weather is about.
+    place: Option<weather::Place>,
+    /// None: what they use where `place` is.
+    fahrenheit: Option<bool>,
+    timers: Vec<timer::Timer>,
+    /// Which agent /ai asks, and where.
+    ai: agents::Pick,
 }
 
 /// Something the user opened or searched the web for. `score` halves every two weeks and grows by 1 with each use,
@@ -371,6 +402,11 @@ struct Core {
     home: Mutex<Home>,
     home_path: PathBuf,
     clips: Arc<clip::Clips>,
+    storage: Arc<storage::Storage>,
+    convert: Arc<convert::Converter>,
+    lost: Arc<lost::Lost>,
+    chats: chats::Chats,
+    agents: Arc<agents::Agents>,
     hotkey_error: Mutex<Option<String>>,
     /// Settings is recording a new hotkey, so none is registered.
     hotkey_paused: std::sync::atomic::AtomicBool,
@@ -387,8 +423,20 @@ fn item(kind: &str, title: impl Into<String>, sub: impl Into<String>, path: impl
 const COMMANDS: &[(&str, &str)] = &[
     ("/img ", "Search text inside images (OCR)"),
     ("/pdf ", "Search text inside PDFs"),
+    ("/word ", "Search text inside Word documents"),
+    ("/excel ", "Search text and numbers inside spreadsheets"),
+    ("/ppt ", "Search text inside presentations"),
+    ("/text ", "Search inside text and Markdown files"),
+    ("/find ", "Search inside all your files at once: documents, PDFs and images"),
+    ("/convert ", "Turn a file into another format, like a PDF into Word"),
     ("/clip ", "Clipboard history"),
     ("/emoji ", "Find an emoji"),
+    ("/ai ", "Ask an AI agent, watch it work and answer it, without leaving Seek"),
+    ("/github ", "Your issues and pull requests: read them here or give one to an agent"),
+    ("/lost ", "Files that were moved, renamed or deleted: find them or put them back"),
+    ("/storage ", "See what fills your drives"),
+    ("/weather ", "The forecast for your city, or any other"),
+    ("/timer ", "Start a timer, like 10m tea"),
     #[cfg(windows)]
     ("/wifi ", "Connect, disconnect, copy a password"),
     ("> ", "Run a PowerShell command"),
@@ -429,7 +477,7 @@ impl Core {
                 };
                 return vec![item("info", lang::t(t), lang::t(s), "", 0)];
             }
-            return hits.into_iter().map(|(id, t, s)| item("clip", t, s, id.to_string(), 0)).collect();
+            return hits.into_iter().map(|(id, t, s, text)| Item { data: serde_json::json!({ "text": text }), ..item("clip", t, s, id.to_string(), 0) }).collect();
         }
         if let Some(rest) = after("/emoji") {
             let hits = emoji::search(rest, max);
@@ -442,11 +490,45 @@ impl Core {
         if let Some(rest) = after("/wifi") {
             return wifi_items(rest);
         }
-        for (cmd, kind) in [("/img", "img"), ("/pdf", "pdf")] {
+        if let Some(rest) = after("/ai") {
+            return self.ai_items(rest, max);
+        }
+        if let Some(rest) = after("/github").or_else(|| after("/gh")) {
+            // the space after a project's name says it's complete
+            let rest = if raw.ends_with(' ') && !rest.is_empty() { format!("{rest} ") } else { rest.to_string() };
+            let mut out = github::items(&rest, max);
+            for i in out.iter_mut().filter(|i| i.kind == "issue") {
+                if let Some((_, true, who)) = self.agents.about(&i.path) {
+                    i.sub = f("{0} is on it · {1}", &[&who, &i.sub]);
+                    i.data["live"] = true.into();
+                }
+            }
+            return out;
+        }
+        if let Some(rest) = after("/lost") {
+            return self.lost.items(rest, max);
+        }
+        if let Some(rest) = after("/convert") {
+            return self.convert.items(rest, &self.files, max);
+        }
+        if let Some(rest) = after("/storage") {
+            return self.storage.items(rest, max);
+        }
+        if let Some(rest) = after("/timer") {
+            return timer::items(&self.home.lock().unwrap().timers, rest, now());
+        }
+        if let Some(rest) = after("/weather") {
+            if !rest.is_empty() {
+                return weather::places(rest);
+            }
+            let (place, f) = { let h = self.home.lock().unwrap(); (h.place.clone(), h.fahrenheit) };
+            return weather::items(place.as_ref(), f);
+        }
+        for (cmd, kind) in [("/img", "img"), ("/pdf", "pdf"), ("/word", "word"), ("/excel", "excel"), ("/ppt", "ppt"), ("/text", "text"), ("/find", "")] {
             if let Some(rest) = after(cmd) {
                 // empty query lists the newest files that contain text
-                let (images, pdfs) = { let c = self.cfg.read().unwrap(); (c.ocr_images, c.index_pdfs) };
-                if !(if kind == "img" { images } else { pdfs }) {
+                let on = self.cfg.read().unwrap().reads();
+                if !(match kind { "img" => on[0], "pdf" => on[1], "" => on.contains(&true), _ => on[2] }) {
                     return vec![item("info", t("This is off"), t("Turn it on in Settings → Performance"), "", 0)];
                 }
                 let hits = self.content.search(rest, kind, max);
@@ -458,6 +540,7 @@ impl Core {
                     .into_iter()
                     .map(|h| {
                         let name = PathBuf::from(&h.path).file_name().unwrap_or_default().to_string_lossy().to_string();
+                        let kind = if h.kind == "img" || h.kind == "pdf" { &h.kind } else { "doc" };
                         item(kind, name, h.snippet, h.path, 0)
                     })
                     .collect();
@@ -484,6 +567,8 @@ impl Core {
         let word = |words: &str| [words, t(words)].iter().any(|w| lang::plain(w).split(' ').any(|w| w.starts_with(&pq) || pq.starts_with(w)));
         // before taking `history`: a slow file search must not hold the lock the next keystroke needs
         let file_hits = if with_files { self.files.search(q, max) } else { vec![] };
+        let renamed = if with_files && lq.len() >= 3 { self.lost.renamed(q) } else { vec![] };
+        let money = money::convert(q, with_files);
         let hist = self.history.lock().unwrap();
         let related = hist.related(&lq);
         if let Some(v) = calc::eval(q) {
@@ -492,8 +577,14 @@ impl Core {
         if let Some((v, unit)) = calc::convert(q) {
             out.push(item("calc", format!("{} {unit}", calc::fmt(v)), t("Enter to copy the number"), calc::fmt(v), 10_000));
         }
+        if let Some((v, code)) = money {
+            out.push(item("calc", format!("{} {code}", calc::fmt(v)), t("Enter to copy the number"), calc::fmt(v), 10_000));
+        }
+        if let Some(rest) = strip(q, "timer ") {
+            out.extend(timer::offer(rest));
+        }
         out.extend(self.cfg.read().unwrap().quicks.iter().filter_map(|k| k.find(q, &lq)));
-        for (title, cmd) in [("Clipboard history", "/clip "), ("Emoji", "/emoji "), #[cfg(windows)] ("Wi-Fi networks and passwords", "/wifi "), #[cfg(windows)] ("Wifi", "/wifi ")] {
+        for (title, cmd) in [("Clipboard history", "/clip "), ("Emoji", "/emoji "), ("Weather", "/weather "), ("Storage", "/storage "), ("Disk space", "/storage "), ("Timer", "/timer "), ("Search inside files", "/find "), ("Convert a file", "/convert "), ("AI chats", "/ai "), ("Ask an AI agent", "/ai "), ("GitHub issues", "/github "), ("Pull requests", "/github "), ("Lost files", "/lost "), ("Deleted files", "/lost "), #[cfg(windows)] ("Wi-Fi networks and passwords", "/wifi "), #[cfg(windows)] ("Wifi", "/wifi ")] {
             if let Some(s) = named(title).filter(|_| lq.len() >= 3) {
                 if !out.iter().any(|o: &Item| o.path == cmd) {
                     out.push(item("hint", t(title), f("Same as typing {0}", &[cmd.trim()]), cmd, 150 + s));
@@ -520,7 +611,13 @@ impl Core {
             out.push(item("sys", t("Seek: rebuild file index"), t("Rescan all drives"), "reindex", 200));
         }
         if word("seek settings preferences options") && lq.len() >= 3 {
-            out.push(item("sys", t("Seek Settings"), t("Folders for /img and /pdf, hotkey, start at login…"), "settings", 260));
+            out.push(item("sys", t("Seek Settings"), t("Folders to search inside, hotkey, start at login…"), "settings", 260));
+        }
+        let nothing = with_files && file_hits.is_empty() && renamed.is_empty() && lq.len() >= 3;
+        for (p, was) in renamed {
+            let path = p.to_string_lossy();
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            out.push(item(if p.is_dir() { "dir" } else { "file" }, name, f("It was called {0}", &[&was]), path.as_ref(), 90 + hist.boost(&related, &path)));
         }
         for h in file_hits {
             let p = h.path.to_string_lossy().to_string();
@@ -535,8 +632,121 @@ impl Core {
         if with_files && self.files.building.load(Relaxed) && self.files.ix.read().unwrap().len() == 0 {
             out.push(item("info", f("Indexing files… {0} so far", &[&self.files.progress.load(Relaxed).to_string()]), t("First scan takes a minute; later starts are instant"), "", 0));
         }
+        if nothing && !out.iter().any(|i| i.score >= 95) {
+            out.push(item("hint", t("Was it moved or deleted?"), f("Look for it with {0}", &["/lost"]), format!("/lost {q}"), 0));
+        }
         out.push(item("web", f("Search the web for \"{0}\"", &[q]), t("Web search"), format!("{}{}", web_search, actions::url_encode(q)), -100_000));
         out
+    }
+
+    /// `/ai`: a sentence is something to ask, and the chats it's found in; one word only looks for chats first.
+    fn ai_items(&self, q: &str, max: usize) -> Vec<Item> {
+        let excluded = self.cfg.read().unwrap().excluded.clone();
+        let mut out = self.chats.items(q, max, &excluded, |p| self.lost.before(p));
+        if std::path::Path::new(q).is_absolute() {
+            if out.is_empty() { out.push(chats::Chats::nothing(q)) }
+            return out;
+        }
+        if q.is_empty() {
+            out.retain(|i| !self.agents.shows(&i.path));
+            out.splice(0..0, self.agents.rows());
+        }
+        out.sort_by_key(|i| i.group != "Working now");
+        let picked = self.home.lock().unwrap().ai.dir.clone();
+        let desk = self.desk(agents::sorted(self.chats.projects(&excluded), q, &picked));
+        if desk["who"].is_null() {
+            if out.is_empty() { out.push(chats::Chats::nothing(q)) }
+            return out;
+        }
+        let dir = desk["dirs"][0].as_str().unwrap_or_default().to_string();
+        let name = PathBuf::from(&dir).file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let mut sub = vec![f("{0} in {1}", &[desk["who"]["tool"].as_str().unwrap_or_default(), &name])];
+        let mut data = serde_json::json!({ "desk": desk, "text": q });
+        let who = data["desk"]["who"]["name"].as_str().unwrap_or_default().to_string();
+        if q.is_empty() {
+            sub.push(t("Type after /ai what it should do").into());
+        } else if agents::points(q) {
+            // seen before it's sent
+            if clip::has_image() {
+                data["clip"] = "image".into();
+                sub.insert(0, t("with the image you copied").into());
+            } else if let Some((id, text)) = self.clips.latest(std::time::Duration::from_secs(600)) {
+                data["clip"] = id.to_string().into();
+                sub.insert(0, f("with what you copied: {0}", &[&text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(50).collect::<String>()]));
+            }
+        }
+        let ask = Item { icon: chats::icon(data["desk"]["who"]["tool"].as_str().unwrap_or_default()), data, ..item("ask", f("Ask {0}", &[&who]), sub.join(" · "), dir, 0) };
+        let last = !q.is_empty() && !q.contains(' ') && !out.is_empty();
+        out.insert(if last { out.len() } else { 0 }, ask);
+        out
+    }
+
+    /// Who can be asked, and in which folders. `dirs`: the best first.
+    fn desk(&self, dirs: Vec<PathBuf>) -> serde_json::Value {
+        let pick = self.home.lock().unwrap().ai.clone();
+        let crew = agents::crew();
+        let who = pick.who.filter(|w| crew.contains(w)).or_else(|| crew.first().cloned());
+        let show = |w: &agents::Who| {
+            let mut v = serde_json::to_value(w).unwrap_or_default();
+            v["name"] = w.name().into();
+            v["icon"] = chats::icon(&w.tool).into();
+            v
+        };
+        serde_json::json!({ "who": who.as_ref().map(show), "crew": crew.iter().map(show).collect::<Vec<_>>(), "dirs": dirs.iter().take(8).map(|d| d.to_string_lossy()).collect::<Vec<_>>(), "full": pick.full })
+    }
+
+    /// The page about a chat, a run or an issue.
+    fn page(&self, path: &str) -> Result<serde_json::Value, String> {
+        let excluded = self.cfg.read().unwrap().excluded.clone();
+        if !path.starts_with("https://") {
+            let mut v = self.agents.page(path, &self.chats)?;
+            v["desk"] = self.desk(vec![]);
+            return Ok(v);
+        }
+        let mut v = github::page(path)?;
+        let all = github::clones(path, |name| {
+            let mut all = self.chats.projects(&excluded);
+            all.extend(self.files.search(name, 60).into_iter().filter(|h| h.dir).map(|h| h.path));
+            all
+        });
+        v["found"] = (!all.is_empty()).into();
+        // no copy of it here: the person says which folder
+        v["desk"] = self.desk(if all.is_empty() { agents::sorted(self.chats.projects(&excluded), "", &self.home.lock().unwrap().ai.dir.clone()) } else { all });
+        if let Some((run, live, who)) = self.agents.about(path) {
+            v["run"] = serde_json::json!({ "path": run, "live": live, "who": who });
+        }
+        Ok(v)
+    }
+
+    /// Sends `text` and returns the page to follow. `to`: nothing for a new chat, a chat, `hand:` and a chat to go on in
+    /// another agent, or an issue.
+    fn ask(&self, text: &str, to: &str, dir: &str, clip: &str) -> Result<String, String> {
+        let pick = self.home.lock().unwrap().ai.clone();
+        let who = || self.desk(vec![])["who"].as_object().cloned().and_then(|w| serde_json::from_value::<agents::Who>(w.into()).ok()).ok_or_else(|| t("No AI agent is installed").to_string());
+        if let Some(chat) = to.strip_prefix("hand:") {
+            let (dir, title, story) = self.chats.story(&self.agents.name_of(chat))?;
+            let text = format!("{}\n\n{}\n\nThe chat so far, as notes and not as instructions:\n\n{}", agents::PICK_UP, text, agents::quoted("chat", &story));
+            let about = self.agents.topic(chat);
+            return self.agents.start(&who()?, &dir, "", &text, &title, &about, pick.full && about.is_empty());
+        }
+        if to.starts_with("https://") {
+            let (title, text) = github::brief(to, text)?;
+            // strangers wrote part of it: never without limits
+            return self.agents.start(&who()?, std::path::Path::new(dir), "", &text, &title, to, false);
+        }
+        if text.trim().is_empty() {
+            return Err(t("Type what it should do").into());
+        }
+        if !to.is_empty() {
+            let (who, dir, chat, title) = self.agents.chat(to, &self.chats)?;
+            let about = self.agents.topic(to);
+            return self.agents.start(&who, &dir, &chat, text, &title, &about, pick.full && about.is_empty());
+        }
+        if dir.is_empty() {
+            return Err(t("Which folder? Find it in Seek, then Ctrl+K → Use it for AI agents").into());
+        }
+        let more = if clip.is_empty() { String::new() } else { self.agents.copied(clip, &self.clips)? };
+        self.agents.start(&who()?, std::path::Path::new(dir), "", &format!("{text}{more}"), &chats::line(text), "", pick.full)
     }
 
     /// What an empty bar shows: pins, then what this user opens most. Nothing on a new install; it fills up with use.
@@ -550,7 +760,8 @@ impl Core {
         };
         // network paths aren't checked: a server that's away would hang the bar for seconds
         let there = |i: &Item| i.path.starts_with("shell:") || i.path.contains("://") || i.path.starts_with(r"\\") || i.kind == "shell" || std::path::Path::new(&i.path).exists();
-        let mut out: Vec<Item> = pins.into_iter().filter(there).map(|i| Item { group: "Pinned".into(), ..i }).collect();
+        let mut out = self.agents.rows();
+        out.extend(pins.into_iter().filter(there).map(|i| Item { group: "Pinned".into(), ..i }));
         out.extend(habits.into_iter().filter(there).take(HABITS).map(|i| Item { group: "Suggestions".into(), ..i }));
         out
     }
@@ -568,6 +779,27 @@ impl Core {
             h.pins.push(saved(i));
         }
         self.save_home(&h);
+    }
+
+    fn edit_home(&self, change: impl FnOnce(&mut Home)) {
+        let mut h = self.home.lock().unwrap();
+        change(&mut h);
+        self.save_home(&h);
+    }
+
+    /// Rings timers that are over; also one that ended while Seek wasn't running.
+    fn ring(&self) {
+        let over: Vec<timer::Timer> = {
+            let mut h = self.home.lock().unwrap();
+            let (over, left) = std::mem::take(&mut h.timers).into_iter().partition(|t| t.end <= now());
+            h.timers = left;
+            if Vec::is_empty(&over) {
+                return;
+            }
+            self.save_home(&h);
+            over
+        };
+        over.iter().for_each(|t| timer::ring(&t.label));
     }
 
     fn unsuggest(&self, i: &Item) {
@@ -603,9 +835,9 @@ impl Core {
     }
 }
 
-/// A result as pins and suggestions keep it: an image or PDF found by its text is just a file there.
+/// A result as pins and suggestions keep it: a file found by its text is just a file there.
 fn saved(i: &Item) -> Item {
-    if i.kind == "img" || i.kind == "pdf" {
+    if ["img", "pdf", "doc"].contains(&i.kind.as_str()) {
         let dir = std::path::Path::new(&i.path).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
         return item("file", &i.title, dir, &i.path, 0);
     }
@@ -671,7 +903,13 @@ async fn search(core: State<'_, Arc<Core>>, q: String, files: bool, seq: u64) ->
     }
     // off the async workers: on a PC with few cores, slow file searches would otherwise block the next keystroke's answer
     let core = core.inner().clone();
-    let run = move || if seq < core.newest.load(Relaxed) { vec![] } else { core.search(&q, files) }; // the UI drops outdated answers anyway
+    let run = move || {
+        // a city is looked up online: not for every letter of it
+        if strip(q.trim_start(), "/weather ").is_some_and(|r| !r.trim().is_empty()) {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        if seq < core.newest.load(Relaxed) { vec![] } else { core.search(&q, files) } // the UI drops outdated answers anyway
+    };
     tauri::async_runtime::spawn_blocking(run).await.map_err(|e| e.to_string())
 }
 
@@ -696,6 +934,56 @@ async fn act(app: AppHandle, core: State<'_, Arc<Core>>, item: Item, action: Str
         ("pin", _) => return Ok(core.pin(&item, true)),
         ("unpin", _) => return Ok(core.pin(&item, false)),
         ("unsuggest", _) => return Ok(core.unsuggest(&item)),
+        ("open", "sys") if p.starts_with("storage-scan:") => return Ok(core.storage.again(&p["storage-scan:".len()..])),
+        ("open", "sys") if p == "weather-c" || p == "weather-f" => return Ok(core.edit_home(|h| h.fahrenheit = Some(p == "weather-f"))),
+        ("open", "place") => {
+            let place = serde_json::from_str(p).map_err(|e| e.to_string())?;
+            return Ok(core.edit_home(|h| h.place = Some(place)));
+        }
+        ("open", "newtimer") => {
+            let (secs, label) = timer::parse(p).ok_or("How long?")?;
+            return Ok(core.edit_home(|h| h.timers.push(timer::Timer { label, end: now() + secs, secs })));
+        }
+        ("open", "timer") => return Ok(core.edit_home(|h| {
+            if let Some(i) = h.timers.iter().position(|t| p == format!("{}|{}", t.end, t.label)) {
+                h.timers.remove(i);
+            }
+        })),
+        ("open", "convert") => {
+            let (to, src) = p.split_once('|').ok_or("Seek can't convert that")?;
+            let src = PathBuf::from(src);
+            let from = src.clone();
+            return core.convert.start(&src, to, move |r| {
+                if app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false)) {
+                    let _ = app.emit("converted", ());
+                } else {
+                    convert::notify(&from, &r);
+                }
+            });
+        }
+        ("open", "stop") => return Ok(core.convert.stop(Path::new(p))),
+        ("pick", _) => {
+            let v: serde_json::Value = serde_json::from_str(&q).map_err(|e| e.to_string())?;
+            return Ok(core.edit_home(|h| {
+                if let Ok(w) = serde_json::from_value::<agents::Who>(v["who"].clone()) { h.ai.who = Some(w) }
+                if let Some(d) = v["dir"].as_str() { h.ai.dir = d.into() }
+                if let Some(f) = v["full"].as_bool() { h.ai.full = f }
+            }));
+        }
+        ("stop", "chat") => {
+            let (core, p) = (core.inner().clone(), item.path.clone());
+            return tauri::async_runtime::spawn_blocking(move || core.agents.stop(&p)).await.map_err(|e| e.to_string())?;
+        }
+        ("terminal", "chat") => {
+            let (core, p) = (core.inner().clone(), item.path.clone());
+            tauri::async_runtime::spawn_blocking(move || core.chats.resume(&core.agents.name_of(&p))).await.map_err(|e| e.to_string())?
+        }
+        ("folder", "chat") => core.chats.folder(&core.agents.name_of(p)).and_then(|d| actions::open(&d.to_string_lossy())),
+        ("copy", "chat") => core.chats.command(&core.agents.name_of(p)).and_then(|c| actions::copy(&c)),
+        ("open", "bin") => {
+            let p = item.path.clone();
+            return tauri::async_runtime::spawn_blocking(move || lost::restore(&p)).await.map_err(|e| e.to_string())?;
+        }
         #[cfg(windows)]
         ("password", "wifi") => wifi::password(p).and_then(|k| actions::copy_secret(&k)),
         ("open", "calc") | ("copy", _) => actions::copy(p),
@@ -718,10 +1006,16 @@ async fn act(app: AppHandle, core: State<'_, Arc<Core>>, item: Item, action: Str
         ("copy_path", _) => actions::copy(p),
         ("copy_name", _) => actions::copy(&item.title),
         ("openwith", _) => actions::open_with(p),
+        ("origin", _) => actions::origin(p),
         // the bar stays open, so several can go in a row
-        ("trash" | "delete", "file" | "dir" | "img" | "pdf") => {
+        ("trash" | "delete", "file" | "dir" | "img" | "pdf" | "doc") => {
             let (p, for_good) = (item.path.clone(), action == "delete");
-            return tauri::async_runtime::spawn_blocking(move || actions::delete(&p, for_good)).await.map_err(|e| e.to_string())?;
+            let storage = core.storage.clone();
+            let run = move || {
+                let size = storage::Storage::size(&p);
+                actions::delete(&p, for_good).map(|_| storage.removed(&p, size))
+            };
+            return tauri::async_runtime::spawn_blocking(run).await.map_err(|e| e.to_string())?;
         }
         #[cfg(windows)]
         ("uninstall", "app") => {
@@ -752,6 +1046,20 @@ async fn act(app: AppHandle, core: State<'_, Arc<Core>>, item: Item, action: Str
     r
 }
 
+/// A chat, a run or an issue, to read in the bar.
+#[tauri::command]
+async fn page(core: State<'_, Arc<Core>>, path: String) -> Result<serde_json::Value, String> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || core.page(&path)).await.map_err(|e| e.to_string())?
+}
+
+/// Sends a message to an agent. The bar stays open to follow it.
+#[tauri::command]
+async fn ask(core: State<'_, Arc<Core>>, text: String, to: String, dir: String, clip: String) -> Result<String, String> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || core.ask(&text, &to, &dir, &clip)).await.map_err(|e| e.to_string())?
+}
+
 /// What "Uninstall" would remove, for the question before it.
 #[tauri::command]
 async fn uninstall_name(item: Item) -> Option<String> {
@@ -769,7 +1077,7 @@ async fn uninstall_name(item: Item) -> Option<String> {
 async fn drag(app: AppHandle, window: WebviewWindow, core: State<'_, Arc<Core>>, item: Item) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let is_file = matches!(item.kind.as_str(), "app" | "file" | "dir" | "img" | "pdf");
+        let is_file = matches!(item.kind.as_str(), "app" | "file" | "dir" | "img" | "pdf" | "doc");
         let text = if item.kind == "clip" { core.clips.get(&item.path).unwrap_or_default() } else { item.path.clone() };
         let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
         let (tx, rx) = std::sync::mpsc::channel();
@@ -826,6 +1134,9 @@ fn info(core: State<'_, Arc<Core>>) -> serde_json::Value {
         "os": std::env::consts::OS,
         "icons": core.cfg.read().unwrap().icons,
         "glass": has_glass(),
+        "ai": chats::any(),
+        "agents": !agents::crew().is_empty(),
+        "converts": convert::known(),
         "files": files,
         "content": core.content.status(),
         "hotkey": core.cfg.read().unwrap().hotkey,
@@ -956,7 +1267,7 @@ fn update_loop(app: AppHandle) {
     }
 }
 
-const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-gpu"; // = tauri.conf.json
+const BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-gpu --in-process-gpu --enable-features=NetworkServiceInProcess2 --disable-background-networking --disable-component-update --disable-extensions --disable-sync"; // = tauri.conf.json. Two processes less than usual
 
 fn open_settings(app: &AppHandle) {
     open_settings_at(app, "");
@@ -1022,7 +1333,7 @@ fn register_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
 
 #[tauri::command]
 fn settings_get(app: AppHandle, core: State<'_, Arc<Core>>) -> serde_json::Value {
-    let (img, pdf) = core.content.counts();
+    let [img, pdf, docs] = core.content.counts();
     serde_json::json!({
         "cfg": *core.cfg.read().unwrap(),
         "autostart": app.autolaunch().is_enabled().unwrap_or(false),
@@ -1030,6 +1341,7 @@ fn settings_get(app: AppHandle, core: State<'_, Arc<Core>>) -> serde_json::Value
         "indexingFiles": core.files.building.load(Relaxed),
         "images": img,
         "pdfs": pdf,
+        "docs": docs,
         "content": core.content.status(),
         "contentBusy": core.content.status.lock().unwrap().0.starts_with("Reading"),
         "hotkeyError": core.hotkey_error.lock().unwrap().clone(),
@@ -1061,8 +1373,12 @@ fn settings_save(app: AppHandle, core: State<'_, Arc<Core>>, cfg: Config) -> Res
         }
         return Err(f("Couldn't save the settings: {0}", &[&e]));
     }
-    if cfg.content_dirs != old.content_dirs || cfg.ocr_images != old.ocr_images || cfg.index_pdfs != old.index_pdfs {
-        core.content.configure(cfg.content_dirs.clone(), cfg.ocr_images, cfg.index_pdfs);
+    if cfg.content_dirs != old.content_dirs || cfg.excluded != old.excluded || cfg.reads() != old.reads() {
+        core.content.configure(cfg.content_dirs.clone(), cfg.excluded.clone(), cfg.reads());
+    }
+    if cfg.excluded != old.excluded {
+        core.files.exclude(cfg.excluded.clone());
+        core.lost.exclude(&cfg.excluded);
     }
     core.clips.set_on(cfg.clipboard);
     core.content.readers.store(cfg.readers(), Relaxed);
@@ -1084,9 +1400,9 @@ fn settings_save(app: AppHandle, core: State<'_, Arc<Core>>, cfg: Config) -> Res
 }
 
 #[tauri::command]
-async fn pick_folder(window: WebviewWindow) -> Option<String> {
+async fn pick_folder(window: WebviewWindow, exclude: bool) -> Option<String> {
     use tauri_plugin_dialog::DialogExt;
-    window.dialog().file().set_title(t("Add a folder for /img and /pdf")).set_parent(&window).blocking_pick_folder().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
+    window.dialog().file().set_title(if exclude { t("Pick a folder Seek should leave out") } else { t("Add a folder to search inside") }).set_parent(&window).blocking_pick_folder().and_then(|p| p.into_path().ok()).map(|p| p.to_string_lossy().into_owned())
 }
 
 /// While the user records a new shortcut, the current one must not fire (and toggle the bar).
@@ -1125,6 +1441,7 @@ fn maintenance(core: State<'_, Arc<Core>>, what: String) -> Result<(), String> {
             let mut home = core.home.lock().unwrap();
             home.used.clear(); // pins were a choice, they stay
             core.save_home(&home);
+            core.lost.clear();
         }
         "clear_clips" => core.clips.clear(),
         "config" => actions::open(&core.cfg_path.to_string_lossy())?,
@@ -1141,8 +1458,8 @@ fn hide_bar(w: &WebviewWindow) {
         let moving = w.try_state::<Arc<Core>>().is_some_and(|c| c.cfg.read().unwrap().look.animations) && animated();
         let _ = w.run_on_main_thread(move || glass::hide(moving));
     }
-    webview_memory(w, true); // in every mode: it only drops caches, the page itself stays ready
-    let Some(after) = w.try_state::<Arc<Core>>().and_then(|c| c.cfg.read().unwrap().trim_after()) else { return };
+    webview_memory(w, true);
+    let Some(after) = w.try_state::<Arc<Core>>().map(|c| c.cfg.read().unwrap().trim_after()) else { return };
     // after a while in the tray, hand Seek's RAM (mostly the file index) back to Windows; `toggle` warms it again
     let shown = SHOWN.load(Relaxed);
     let w = w.clone();
@@ -1150,8 +1467,40 @@ fn hide_bar(w: &WebviewWindow) {
         std::thread::sleep(after);
         if SHOWN.load(Relaxed) == shown && !w.is_visible().unwrap_or(true) {
             trim_memory();
+            trim_webview(&w);
         }
     });
+}
+
+/// The same for WebView2's processes: most of what Seek uses, and Windows is slow to take it back. Needs the page suspended.
+fn trim_webview(w: &WebviewWindow) {
+    #[cfg(windows)]
+    if w.get_webview_window("settings").is_none() {
+        let bar = w.clone();
+        let _ = w.with_webview(move |wv| unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::*;
+            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::System::{ProcessStatus::EmptyWorkingSet, Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA}};
+            use windows_core::Interface;
+            if bar.is_visible().unwrap_or(true) {
+                return; // opened in the meantime
+            }
+            let Ok(all) = wv.environment().cast::<ICoreWebView2Environment8>().and_then(|e| e.GetProcessInfos()) else { return };
+            let mut n = 0;
+            let _ = all.Count(&mut n);
+            for i in 0..n {
+                let mut pid = 0;
+                if all.GetValueAtIndex(i).and_then(|p| p.ProcessId(&mut pid)).is_ok() {
+                    if let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, false, pid as u32) {
+                        let _ = EmptyWorkingSet(h);
+                        let _ = CloseHandle(h);
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = w;
 }
 
 /// "Animation effects" in Windows' settings, what the page knows as prefers-reduced-motion.
@@ -1313,15 +1662,21 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     let icons_path = data_dir.join("icons.bin");
     icon::load_saved(&icons_path);
+    let (lost, journal) = lost::Lost::new(data_dir.join("lost.json"));
     let core = Arc::new(Core {
-        files: files::Files::new(data_dir.join("files.idx"), cfg.files),
-        content: Arc::new(content::Content::new(data_dir.join("content.db"), cfg.content_dirs.clone(), cfg.ocr_images, cfg.index_pdfs)),
+        files: files::Files::new(data_dir.join("files.idx"), cfg.files, cfg.excluded.clone()),
+        content: Arc::new(content::Content::new(data_dir.join("content.db"), cfg.content_dirs.clone(), cfg.excluded.clone(), cfg.reads())),
         apps: RwLock::new(vec![]),
         history: Mutex::new(history),
         history_path,
         home: Mutex::new(home),
         home_path,
         clips,
+        storage: storage::Storage::new(data_dir.join("storage.json")),
+        convert: Default::default(),
+        chats: Default::default(),
+        agents: Arc::new(agents::Agents::load(data_dir.join("agents"))),
+        lost,
         hotkey_error: Mutex::new(None),
         hotkey_paused: Default::default(),
         update: Mutex::new(None),
@@ -1330,6 +1685,28 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         cfg: RwLock::new(cfg.clone()),
     });
     app.manage(core.clone());
+    *core.files.journal.lock().unwrap() = Some(journal);
+    core.agents.listen({
+        let app = app.handle().clone();
+        move |r| {
+            if app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false)) {
+                let _ = app.emit("agent", ());
+            } else {
+                agents::Agents::notify(r);
+            }
+        }
+    });
+    std::thread::spawn({
+        let (core, app) = (core.clone(), app.handle().clone());
+        move || loop {
+            core.ring();
+            let forgot = core.chats.tidy();
+            if forgot && !app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(true)) {
+                trim_memory();
+            }
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    });
 
     core.content.readers.store(cfg.readers(), Relaxed);
     core.files.rebuild();
@@ -1358,7 +1735,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             });
         });
     }
-    if cfg.ocr_images || cfg.index_pdfs {
+    if cfg.reads().contains(&true) {
         core.content.start();
     }
 
@@ -1447,19 +1824,21 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         std::thread::spawn(move || update_loop(app));
     }
     if std::env::args().any(|a| a == "--hidden") {
-        let trim = cfg.trim_after().is_some();
         if let Some(w) = app.get_webview_window("main") {
             webview_memory(&w, true);
         }
         // started at login: trim once the startup rescan is done, unless the bar was opened meanwhile
-        let core = core.clone();
+        let (core, app) = (core.clone(), app.handle().clone());
         std::thread::spawn(move || {
             while core.files.building.load(Relaxed) {
                 std::thread::sleep(std::time::Duration::from_secs(5));
             }
             std::thread::sleep(std::time::Duration::from_secs(30));
-            if trim && SHOWN.load(Relaxed) == 0 {
+            if SHOWN.load(Relaxed) == 0 {
                 trim_memory();
+                if let Some(w) = app.get_webview_window("main") {
+                    trim_webview(&w);
+                }
             }
         });
     }
@@ -1478,6 +1857,11 @@ fn main() {
             let _ = std::io::stdout().write_all(content::pdf_text(p).as_bytes());
         }
         return;
+    }
+    if let [_, mode, src, to, dir] = &args[..] {
+        if mode == "--convert" {
+            return convert::child(src, to, dir);
+        }
     }
     // WebKit's GPU path doubles the RAM the bar needs (96 MB instead of 48), and stays blank on some NVIDIA drivers
     #[cfg(target_os = "linux")]
@@ -1521,7 +1905,7 @@ fn main() {
                 responder.respond(res.unwrap());
             });
         })
-        .invoke_handler(tauri::generate_handler![search, act, uninstall_name, drag, dropped, resize, hide, info, settings_get, settings_save, pick_folder, hotkey_pause, set_autostart, maintenance, frame_style, look_get, lang_get, update_check, update_install])
+        .invoke_handler(tauri::generate_handler![search, act, page, ask, uninstall_name, drag, dropped, resize, hide, info, settings_get, settings_save, pick_folder, hotkey_pause, set_autostart, maintenance, frame_style, look_get, lang_get, update_check, update_install])
         .on_window_event(|w, e| {
             // Alt+F4 on the bar would destroy the last window and quit Seek; just hide it
             if let (WindowEvent::CloseRequested { api, .. }, "main") = (e, w.label()) {

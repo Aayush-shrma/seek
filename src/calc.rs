@@ -51,7 +51,7 @@ pub fn fmt(v: f64) -> String {
 }
 
 /// A plain number or a sum.
-fn number(s: &str) -> Option<f64> {
+pub fn number(s: &str) -> Option<f64> {
     let s = s.trim().replace(',', "");
     s.parse().ok().filter(|v: &f64| v.is_finite()).or_else(|| eval(&s))
 }

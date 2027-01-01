@@ -3,8 +3,8 @@ const fs = require('fs'), path = require('path'), assert = require('assert');
 const root = path.join(__dirname, '..');
 const read = (f) => fs.readFileSync(path.join(root, f), 'utf8').replace(/\r\n/g, '\n');
 const rust = fs.readdirSync(path.join(root, 'src')).filter((f) => f.endsWith('.rs')).map((f) => read('src/' + f).split('#[cfg(test)]\nmod tests')[0]).join('\n');
-const page = read('ui/settings.html'), bar = read('ui/app.js');
-const code = [rust.replace(/\\"/g, '"'), page, bar, read('ui/index.html'), read('ui/themes.js')].join('\n').replace(/\\'/g, "'").replace(/&amp;/g, '&');
+const page = read('ui/settings.html'), bar = read('ui/app.js') + read('ui/panel.js') + read('ui/talk.js');
+const code = [rust.replace(/\\"/g, '"'), page, bar, read('ui/index.html'), read('ui/themes.js'), read('ui/panel.js')].join('\n').replace(/\\'/g, "'").replace(/&amp;/g, '&');
 
 // what is certainly shown: arguments of t(), f(), tr() and set_status(), and the text in Settings' HTML
 const used = new Set();

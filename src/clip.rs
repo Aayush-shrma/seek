@@ -51,8 +51,8 @@ impl Clips {
         }
     }
 
-    /// (id, first line, details) of the entries containing every word of `q`, newest first.
-    pub fn search(&self, q: &str, limit: usize) -> Vec<(u64, String, String)> {
+    /// (id, first line, details, its beginning) of the entries containing every word of `q`, newest first.
+    pub fn search(&self, q: &str, limit: usize) -> Vec<(u64, String, String, String)> {
         let terms: Vec<String> = q.to_lowercase().split_whitespace().map(String::from).collect();
         let l = self.list.lock().unwrap();
         let hits = l.iter().filter(|c| {
@@ -66,12 +66,18 @@ impl Clips {
                 let chars = c.text.chars().count();
                 let size = if lines > 1 { f("{0} lines · ", &[&lines.to_string()]) } else { String::new() };
                 let chars = if chars == 1 { t("1 character").to_string() } else { f("{0} characters", &[&chars.to_string()]) };
-                (c.id, first, format!("{size}{chars} · {}", ago(c.at.elapsed())))
+                (c.id, first, format!("{size}{chars} · {}", ago(c.at.elapsed())), c.text.trim().chars().take(400).collect())
             })
             .collect()
     }
     pub fn get(&self, id: &str) -> Option<String> {
         self.list.lock().unwrap().iter().find(|c| c.id.to_string() == id).map(|c| c.text.clone())
+    }
+    /// (id, text) of the last thing copied, if that was within `age` and is still on the clipboard: not when a file was copied since.
+    pub fn latest(&self, age: Duration) -> Option<(u64, String)> {
+        let last = self.list.lock().unwrap().first().filter(|c| c.at.elapsed() < age).map(|c| (c.id, c.text.clone()))?;
+        let now = arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok()?;
+        (now == last.1).then_some(last)
     }
     pub fn remove(&self, id: &str) {
         self.list.lock().unwrap().retain(|c| c.id.to_string() != id);
@@ -120,6 +126,32 @@ fn version() -> Option<u32> {
     None
 }
 
+/// Is a picture on the clipboard right now? Windows only: elsewhere asking means fetching it.
+pub fn has_image() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
+        // 8: CF_DIB; some programs offer only a PNG
+        [8, unsafe { RegisterClipboardFormatW(windows::core::w!("PNG")) }].into_iter().any(|f| unsafe { IsClipboardFormatAvailable(f) }.is_ok()) && !private()
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// The picture on the clipboard, as a PNG file.
+pub fn save_image(to: &std::path::Path) -> Result<(), String> {
+    let i = arboard::Clipboard::new().and_then(|mut c| c.get_image()).map_err(|_| t("The image is no longer on the clipboard").to_string())?;
+    let write = || -> Result<(), Box<dyn std::error::Error>> {
+        let mut e = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(to)?), i.width as u32, i.height as u32);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        let mut w = e.write_header()?;
+        w.write_image_data(&i.bytes)?;
+        Ok(w.finish()?) // or a full disk goes unnoticed
+    };
+    write().map_err(|e| e.to_string())
+}
+
 /// Password managers mark what they copy with these formats, so clipboard histories leave it alone.
 fn private() -> bool {
     #[cfg(windows)]
@@ -159,7 +191,7 @@ fn targets() -> Option<(Vec<u32>, u32)> {
     None
 }
 
-fn ago(d: Duration) -> String {
+pub fn ago(d: Duration) -> String {
     match d.as_secs() {
         0..=59 => t("just now").into(),
         s @ 60..=3599 => f("{0} min ago", &[&(s / 60).to_string()]),

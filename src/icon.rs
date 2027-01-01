@@ -100,7 +100,10 @@ pub fn request(target: String, preview: bool, answer: impl FnOnce(Icon) + Send +
 }
 
 fn get(target: &str, preview: bool) -> Icon {
-    let key = if preview {
+    let site = target.strip_prefix("site:");
+    let key = if site.is_some() {
+        target.to_string()
+    } else if preview {
         // a picture that was saved again needs a new preview
         let t = std::fs::metadata(target).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
         format!("{PREVIEW}{t}:{target}")
@@ -108,7 +111,7 @@ fn get(target: &str, preview: bool) -> Icon {
         cache_key(target)
     };
     cached(&key).unwrap_or_else(|| {
-        let icon = load(target, preview);
+        let icon = site.map_or_else(|| load(target, preview), |host| crate::sites::favicon(host).map(|(b, mime)| (b.into(), mime)));
         keep(key, &icon);
         icon
     })
